@@ -12,6 +12,7 @@ import {
   getChunkedUploadStatus,
   startChunkedUpload,
   UPLOAD_CHUNK_BYTES,
+  UPLOAD_SESSION_IDLE_SECONDS,
   UploadRequestError,
 } from '@/lib/chunked-upload';
 
@@ -168,7 +169,11 @@ function uploadErrorResponse(error: unknown, request?: NextRequest) {
 export async function GET(request: NextRequest) {
   try {
     const id = request.headers.get('Upload-Id');
-    const result = id ? getChunkedUploadStatus(id) : { ...getUploadConfig(), chunkSizeBytes: UPLOAD_CHUNK_BYTES };
+    const result = id ? getChunkedUploadStatus(id) : {
+      ...getUploadConfig(),
+      chunkSizeBytes: UPLOAD_CHUNK_BYTES,
+      sessionIdleSeconds: UPLOAD_SESSION_IDLE_SECONDS,
+    };
     return NextResponse.json({ success: true, ...result }, { headers: { 'Cache-Control': 'no-store' } });
   } catch (error) {
     return uploadErrorResponse(error, request);
@@ -182,7 +187,7 @@ export async function PUT(request: NextRequest) {
 
     const config = getUploadConfig();
     const body = await readLimitedBody(request, 4096);
-    let metadata: { fileName?: unknown; size?: unknown };
+    let metadata: { fileName?: unknown; size?: unknown; requestId?: unknown };
     try {
       metadata = JSON.parse(body.toString('utf8'));
     } catch {
@@ -193,8 +198,12 @@ export async function PUT(request: NextRequest) {
       throw new UploadRequestError('Geçersiz yükleme bilgisi.');
     }
     if (metadata.size > config.maxFileSizeBytes) throw tooLarge(config.maxFileSizeGb);
+    if (metadata.requestId !== undefined &&
+      (typeof metadata.requestId !== 'string' || !/^[a-f0-9]{32}$/.test(metadata.requestId))) {
+      throw new UploadRequestError('Yükleme istek kimliği geçersiz.');
+    }
     const fileName = validateFileName(metadata.fileName, config.allowedExtensions);
-    const id = startChunkedUpload(fileName, metadata.size);
+    const id = startChunkedUpload(fileName, metadata.size, metadata.requestId);
     return NextResponse.json({ success: true, id }, { status: 201 });
   } catch (error) {
     return uploadErrorResponse(error, request);

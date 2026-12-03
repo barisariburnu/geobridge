@@ -138,7 +138,7 @@ Notes:
 - Files list: [`GET /api/files`](src/app/api/files/route.ts)
 - File delete: [`DELETE /api/files`](src/app/api/files/route.ts)
 
-Chunked transfers use a single running application instance and expire after five minutes without receiving a chunk. Keep the upload tab open until the file is published. An application restart interrupts active transfers.
+Chunked transfers use a single running application instance. If the connection drops, the browser checks which bytes the server received and reduces the size of subsequent requests when needed. On HTTPS, reopen the app in the same browser and select the original file to resume within 24 hours. The browser verifies the already uploaded prefix before resuming after a reload. Keep the tab open for automatic retry. An application restart clears active transfer sessions.
 
 ## Security Notes
 

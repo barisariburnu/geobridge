@@ -6,6 +6,7 @@ import { Card, CardContent } from '@/components/ui/card';
 import { Button } from '@/components/ui/button';
 import { Progress } from '@/components/ui/progress';
 import { Alert, AlertDescription } from '@/components/ui/alert';
+import { discardSavedUpload, uploadInChunks, uploadRequest } from '@/lib/browser-upload';
 import { 
   Upload, 
   File, 
@@ -53,70 +54,12 @@ function formatFileSize(bytes: number): string {
   return parseFloat((bytes / Math.pow(k, i)).toFixed(2)) + ' ' + sizes[i];
 }
 
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-
-async function uploadRequest(options: RequestInit, retries = 0) {
-  for (let attempt = 0; ; attempt++) {
-    const response = await fetch('/api/upload', options).catch(() => null);
-    options.signal?.throwIfAborted();
-    const data = await response?.json().catch(() => null);
-    if (response?.ok && data?.success) return data;
-
-    const retryable = !response || response.status === 409 || response.status === 429 || response.status >= 500;
-    if (!retryable || attempt >= retries) {
-      throw new Error(data?.message || (response ? `Upload request failed (${response.status}).` : 'Upload connection was interrupted.'));
-    }
-    await delay(500 * 2 ** attempt);
-  }
-}
-
-async function uploadInChunks(
-  file: File,
-  chunkSize: number,
-  signal: AbortSignal,
-  onProgress: (fraction: number) => void,
-) {
-  const { id } = await uploadRequest({
-    method: 'PUT',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ fileName: file.name, size: file.size }),
-    signal,
-  });
-  if (typeof id !== 'string' || !id) throw new Error('The upload session could not be started.');
-
-  const headers = { 'Upload-Id': id };
-  let offset = 0;
-  try {
-    while (offset < file.size) {
-      const end = Math.min(offset + chunkSize, file.size);
-      const part = await uploadRequest({
-        method: 'PATCH',
-        headers: { ...headers, 'Upload-Offset': String(offset), 'Content-Type': 'application/octet-stream' },
-        body: file.slice(offset, end),
-        signal,
-      }, 8);
-      if (part.offset !== end) throw new Error('The server did not acknowledge the expected file offset.');
-      offset = part.offset;
-      onProgress(Math.min(offset / file.size, 0.99));
-    }
-
-    while (true) {
-      const { state } = await uploadRequest({ headers, cache: 'no-store', signal }, 4);
-      if (state === 'complete') return;
-      if (state !== 'finalizing') throw new Error('The server could not finish the SFTP transfer.');
-      await delay(2000);
-    }
-  } finally {
-    if (offset < file.size) {
-      void fetch('/api/upload', { method: 'DELETE', headers, keepalive: true }).catch(() => {});
-    }
-  }
-}
-
 export function FileUpload({ onUploadSuccess }: FileUploadProps) {
   const [files, setFiles] = useState<File[]>([]);
   const [uploading, setUploading] = useState(false);
   const [progress, setProgress] = useState(0);
+  const [reconnecting, setReconnecting] = useState(false);
+  const [pausedFiles, setPausedFiles] = useState<File[]>([]);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [allowedExtensions, setAllowedExtensions] = useState<string[]>(DEFAULT_ALLOWED_EXTENSIONS);
   const [maxFileSizeBytes, setMaxFileSizeBytes] = useState<number | null>(null);
@@ -194,6 +137,16 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
     setFiles(prev => prev.filter((_, i) => i !== index));
   };
 
+  const discardFile = async (file: File) => {
+    try {
+      await discardSavedUpload(file);
+      setPausedFiles(previous => previous.filter(item => item !== file));
+      setMessage({ type: 'success', text: 'Saved upload discarded.' });
+    } catch (error) {
+      setMessage({ type: 'error', text: error instanceof Error ? error.message : 'Could not discard the saved upload.' });
+    }
+  };
+
   const uploadFiles = async () => {
     if (files.length === 0 || activeUpload.current) return;
 
@@ -206,12 +159,14 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
     let successCount = 0;
     let errorCount = 0;
     let lastError = '';
+    const failedFiles: File[] = [];
 
     for (let i = 0; i < files.length; i++) {
       const file = files[i];
       try {
-        if (chunkSizeBytes > 0 && file.size > chunkSizeBytes) {
-          await uploadInChunks(file, chunkSizeBytes, controller.signal, (fraction) => {
+        if (chunkSizeBytes > 0 && file.size > 1024 ** 2) {
+          await uploadInChunks(file, chunkSizeBytes, controller.signal, (fraction, tryingAgain) => {
+            setReconnecting(Boolean(tryingAgain));
             setProgress(((i + fraction) / files.length) * 100);
           });
         } else {
@@ -226,14 +181,17 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
           return;
         }
         errorCount++;
+        failedFiles.push(file);
         lastError = err instanceof Error ? err.message : 'Unknown error';
       }
 
+      setReconnecting(false);
       setProgress(((i + 1) / files.length) * 100);
     }
 
     activeUpload.current = null;
     setUploading(false);
+    setPausedFiles(failedFiles.filter(file => chunkSizeBytes > 0 && file.size > 1024 ** 2));
 
     if (errorCount === 0) {
       setMessage({ type: 'success', text: `${successCount} file(s) uploaded successfully` });
@@ -242,12 +200,12 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
     } else if (successCount > 0) {
       setMessage({ 
         type: 'success', 
-        text: `${successCount} file(s) uploaded, ${errorCount} failed: ${lastError}`
+        text: `${successCount} file(s) uploaded, ${errorCount} incomplete. ${lastError}`
       });
-      setFiles([]);
+      setFiles(failedFiles);
       onUploadSuccess();
     } else {
-      setMessage({ type: 'error', text: `Upload failed: ${lastError}` });
+      setMessage({ type: 'error', text: lastError });
     }
   };
 
@@ -312,6 +270,11 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
                     <div className="min-w-0">
                       <p className="text-sm font-medium text-slate-200 truncate">{file.name}</p>
                       <p className="text-xs text-slate-500">{formatFileSize(file.size)}</p>
+                      {!uploading && pausedFiles.includes(file) && (
+                        <button type="button" className="mt-1 text-xs text-slate-300 underline" onClick={() => void discardFile(file)}>
+                          Discard saved upload
+                        </button>
+                      )}
                     </div>
                   </div>
                   <Button
@@ -334,8 +297,8 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
       {uploading && (
         <div className="space-y-2">
           <Progress value={progress} className="h-2 bg-slate-700" />
-          <p className="text-sm text-slate-400 text-center">
-            Uploading... {Math.round(progress)}%
+          <p className="text-sm text-slate-400 text-center" role="status">
+            {reconnecting ? 'Reconnecting…' : 'Uploading…'} {Math.floor(progress)}%
           </p>
         </div>
       )}

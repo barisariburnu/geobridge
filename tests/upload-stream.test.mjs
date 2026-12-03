@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict';
+import { createHash } from 'node:crypto';
 import { EventEmitter } from 'node:events';
 import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
@@ -179,6 +180,9 @@ test('authenticates chunk creation, enforces total and assembles ordered chunks 
   assert.equal((await send(0, '123456789')).status, 413);
   assert.equal((await (await send(0, '1234')).json()).offset, 4);
   assert.equal((await (await send(0, '1234')).json()).offset, 4);
+  const checksum = createHash('sha256').update(createHash('sha256').update('1234').digest()).digest('hex');
+  const checkpoint = await (await route.GET(chunkRequest('GET', { id }))).json();
+  assert.equal(checkpoint.checksum, checksum);
   assert.equal(stored.size, 0);
   assert.equal((await (await send(4, '5678')).json()).offset, 8);
 
@@ -205,4 +209,121 @@ test('cancellation releases a stalled chunk request without publishing a partial
   assert.equal((await pending).status, 410);
   assert.equal((await route.GET(chunkRequest('GET', { id }))).status, 404);
   assert.equal(stored.size, 0);
+});
+
+test('browser resumes from the acknowledged byte after a lost response and shrinks a timed-out chunk', async () => {
+  const { uploadInChunks } = loadTypeScript('../src/lib/browser-upload.ts');
+  const file = new File([new Uint8Array(4 * 1024 ** 2)], 'fixture.ecw');
+  let committed = 0;
+  let starts = 0;
+  let checks = 0;
+  const attempts = [];
+  const fetchUpload = async (_url, options) => {
+    const method = options.method ?? 'GET';
+    if (method === 'PUT') {
+      starts++;
+      return Response.json({ success: true, id: 'fixture' });
+    }
+    if (method === 'GET') {
+      checks++;
+      return Response.json({ success: true, state: committed === file.size ? 'complete' : 'receiving', offset: committed });
+    }
+    assert.equal(method, 'PATCH');
+    const offset = Number(options.headers['Upload-Offset']);
+    attempts.push({ offset, size: options.body.size });
+    assert.equal(offset, committed);
+    if (attempts.length === 2) return new Response('', { status: 524 });
+    committed += options.body.size;
+    if (attempts.length === 1) throw new TypeError('response lost');
+    return Response.json({ success: true, offset: committed });
+  };
+  await uploadInChunks(file, 8 * 1024 ** 2, new AbortController().signal, () => {}, {
+    fetchUpload, wait: async () => {}, storage: new Map(),
+  });
+  assert.equal(starts, 1);
+  assert.ok(checks >= 2);
+  assert.equal(attempts[1].offset, attempts[0].size);
+  assert.equal(attempts[2].offset, attempts[1].offset);
+  assert.ok(attempts[2].size < attempts[1].size);
+  assert.equal(committed, file.size);
+});
+
+test('a new page resumes an interrupted file using the saved transfer without restarting it', async () => {
+  const loadClient = () => loadTypeScript('../src/lib/browser-upload.ts').uploadInChunks;
+  const bytes = new Uint8Array(4 * 1024 ** 2);
+  const file = () => new File([bytes], 'fixture.ecw', { lastModified: 123456 });
+  let committed = 0;
+  let offline = true;
+  let starts = 0;
+  const storage = new Map();
+  const fetchUpload = async (_url, options) => {
+    const method = options.method ?? 'GET';
+    if (method === 'PUT') {
+      starts++;
+      return Response.json({ success: true, id: 'fixture' });
+    }
+    if (method === 'GET') {
+      const prefix = createHash('sha256').update(bytes.subarray(0, committed)).digest();
+      const checksum = createHash('sha256').update(prefix).digest('hex');
+      return Response.json({
+        success: true, offset: committed, state: committed === bytes.length ? 'complete' : 'receiving',
+        checksum, checksumBlockBytes: 8 * 1024 ** 2,
+      });
+    }
+    assert.equal(method, 'PATCH');
+    assert.equal(Number(options.headers['Upload-Offset']), committed);
+    if (offline && committed > 0) throw new TypeError('Connection unavailable');
+    committed += options.body.size;
+    return Response.json({ success: true, offset: committed });
+  };
+  const upload = () => loadClient()(file(), 8 * 1024 ** 2, new AbortController().signal, () => {}, {
+    fetchUpload, wait: async () => {}, storage,
+  });
+  await assert.rejects(upload(), /Upload paused at 50\.0%/);
+  assert.equal(committed, 2 * 1024 ** 2);
+  assert.equal(storage.size, 1);
+  offline = false;
+  const differentBytes = bytes.slice();
+  differentBytes[128 * 1024] = 1;
+  const different = new File([differentBytes], 'fixture.ecw', { lastModified: 123456 });
+  await assert.rejects(
+    loadClient()(different, 8 * 1024 ** 2, new AbortController().signal, () => {}, {
+      fetchUpload, wait: async () => {}, storage,
+    }),
+    /differs from the saved upload/,
+  );
+  assert.equal(committed, 2 * 1024 ** 2);
+  await upload();
+  assert.equal(committed, bytes.length);
+  assert.equal(starts, 1);
+  assert.equal(storage.size, 0);
+});
+
+test('browser accepts a newer acknowledged offset that falls inside the requested chunk', async () => {
+  const { uploadInChunks } = loadTypeScript('../src/lib/browser-upload.ts');
+  const bytes = new Uint8Array(3 * 1024 ** 2);
+  const file = new File([bytes], 'fixture.ecw');
+  let committed = 0;
+  let parts = 0;
+  const fetchUpload = async (_url, options) => {
+    if (options.method === 'PUT') return Response.json({ success: true, id: 'fixture' });
+    if (!options.method) return Response.json({ success: true, state: 'complete', offset: committed });
+    assert.equal(Number(options.headers['Upload-Offset']), committed);
+    committed += parts++ === 0 ? 256 * 1024 : options.body.size;
+    return Response.json({ success: true, offset: committed });
+  };
+  await uploadInChunks(file, 8 * 1024 ** 2, new AbortController().signal, () => {}, {
+    fetchUpload, wait: async () => {}, storage: new Map(),
+  });
+  assert.equal(committed, bytes.length);
+});
+
+test('retrying an upload start reuses the transfer even when its first response was lost', async () => {
+  const { route } = setup();
+  const start = () => route.PUT(chunkRequest('PUT', { body: JSON.stringify({
+    fileName: 'fixture.tif', size: 8, requestId: '0123456789abcdef0123456789abcdef',
+  }) }));
+  const { id } = await (await start()).json();
+  assert.equal((await (await start()).json()).id, id);
+  assert.equal((await route.DELETE(chunkRequest('DELETE', { id }))).status, 200);
 });

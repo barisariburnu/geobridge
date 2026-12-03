@@ -1,12 +1,39 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { PassThrough } from 'node:stream';
 import { reportError } from './monitoring.cjs';
 import { uploadFileViaSSH } from './ssh';
 
 export const UPLOAD_CHUNK_BYTES = 8 * 1024 ** 2;
-const SESSION_IDLE_MS = 5 * 60 * 1000;
+export const UPLOAD_SESSION_IDLE_SECONDS = 24 * 60 * 60;
+const SESSION_IDLE_MS = UPLOAD_SESSION_IDLE_SECONDS * 1000;
 const FINALIZATION_TIMEOUT_MS = 48 * 60 * 60 * 1000;
 const MAX_ACTIVE_UPLOADS = 4;
+
+class UploadChecksum {
+  private readonly blocks = createHash('sha256');
+  private block = createHash('sha256');
+  private blockLength = 0;
+
+  update(bytes: Buffer) {
+    for (let offset = 0; offset < bytes.length;) {
+      const length = Math.min(bytes.length - offset, UPLOAD_CHUNK_BYTES - this.blockLength);
+      this.block.update(bytes.subarray(offset, offset + length));
+      this.blockLength += length;
+      offset += length;
+      if (this.blockLength === UPLOAD_CHUNK_BYTES) {
+        this.blocks.update(this.block.digest());
+        this.block = createHash('sha256');
+        this.blockLength = 0;
+      }
+    }
+  }
+
+  digest() {
+    const blocks = this.blocks.copy();
+    if (this.blockLength > 0) blocks.update(this.block.copy().digest());
+    return blocks.digest('hex');
+  }
+}
 
 export class UploadRequestError extends Error {
   constructor(message: string, readonly status = 400) {
@@ -21,6 +48,7 @@ interface Transfer {
   size: number;
   offset: number;
   busy: boolean;
+  checksum: UploadChecksum;
   timer?: ReturnType<typeof setTimeout>;
 }
 
@@ -46,7 +74,13 @@ function getTransfer(id: string): Transfer {
   return transfer;
 }
 
-export function startChunkedUpload(fileName: string, size: number) {
+export function startChunkedUpload(fileName: string, size: number, requestId?: string) {
+  // Replays of an authenticated start request reuse the same transfer.
+  const id = requestId
+    ? createHash('sha256').update(JSON.stringify([requestId, fileName, size])).digest('base64url')
+    : randomUUID();
+  if (transfers.has(id)) return id;
+
   const activeCount = Array.from(transfers.values()).filter(({ state }) => (
     state === 'receiving' || state === 'finalizing'
   )).length;
@@ -55,10 +89,11 @@ export function startChunkedUpload(fileName: string, size: number) {
   }
 
   // This token authorizes one transfer, including uploads that outlast the login cookie.
-  const id = randomUUID();
   const stream = new PassThrough();
   const controller = new AbortController();
-  const transfer: Transfer = { stream, controller, state: 'receiving', size, offset: 0, busy: false };
+  const transfer: Transfer = {
+    stream, controller, state: 'receiving', size, offset: 0, busy: false, checksum: new UploadChecksum(),
+  };
   transfers.set(id, transfer);
   expireTransfer(id, transfer);
   stream.on('error', () => {});
@@ -81,8 +116,8 @@ export function startChunkedUpload(fileName: string, size: number) {
 }
 
 export function getChunkedUploadStatus(id: string) {
-  const { state, offset } = getTransfer(id);
-  return { state, offset };
+  const { state, offset, checksum } = getTransfer(id);
+  return { state, offset, checksum: checksum.digest(), checksumBlockBytes: UPLOAD_CHUNK_BYTES };
 }
 
 export function cancelChunkedUpload(id: string) {
@@ -122,6 +157,7 @@ export async function appendUploadChunk(
       transfer.stream.write(chunk, (error) => error ? reject(error) : resolve());
     });
     transfer.controller.signal.throwIfAborted();
+    transfer.checksum.update(chunk);
     transfer.offset += chunk.length;
     if (transfer.offset === transfer.size) {
       transfer.state = 'finalizing';
