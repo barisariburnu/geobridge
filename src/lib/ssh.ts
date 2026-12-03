@@ -267,7 +267,7 @@ export async function uploadFileViaSSH(
     const publish = `chmod 644 -- ${shellEscape(targetStagePath)} && mv -fT -- ${shellEscape(targetStagePath)} ${shellEscape(targetFilePath)}`;
     let usedSudo = openedStagePath !== targetStagePath;
     if (!usedSudo) {
-      const result = await executeCommand(conn, publish);
+      const result = await waitForSSH(executeCommand(conn, publish), signal);
       if (result.code !== 0 && !config.sudoEnabled) {
         throw new Error(`Dosya hedefe taşınamadı. ${result.output}`);
       }
@@ -278,11 +278,11 @@ export async function uploadFileViaSSH(
       targetStageNeedsSudoCleanup = true;
       if (openedStagePath !== targetStagePath) {
         const prepare = `mkdir -p -- ${shellEscape(targetPath)} && mv -fT -- ${shellEscape(openedStagePath)} ${shellEscape(targetStagePath)}`;
-        const result = await executeCommand(conn, buildSudoCommand(prepare, config));
+        const result = await waitForSSH(executeCommand(conn, buildSudoCommand(prepare, config)), signal);
         if (result.code !== 0) throw new Error(`Dosya hedef dizinde hazırlanamadı. ${result.output}`);
         signal.throwIfAborted();
       }
-      const result = await executeCommand(conn, buildSudoCommand(publish, config));
+      const result = await waitForSSH(executeCommand(conn, buildSudoCommand(publish, config)), signal);
       if (result.code !== 0) throw new Error(`Dosya sudo ile taşınamadı. ${result.output}`);
     }
     published = true;

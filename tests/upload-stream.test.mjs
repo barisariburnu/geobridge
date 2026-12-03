@@ -27,8 +27,21 @@ const config = loadTypeScript('../src/lib/upload-config.ts');
 function setup({ maxFileSizeBytes = 8, loggedIn = true, upload, configError } = {}) {
   const stored = new Map();
   const failures = [];
+  const ssh = {
+    async uploadFileViaSSH(fileName, source, complete, signal) {
+      assert.ok(source instanceof Readable);
+      if (upload) return upload();
+      const chunks = [];
+      for await (const chunk of source) chunks.push(chunk);
+      await complete;
+      signal.throwIfAborted();
+      stored.set(fileName, Buffer.concat(chunks).toString());
+      return { success: true, message: 'uploaded', filePath: '/uploads/' + fileName, size: stored.get(fileName).length };
+    },
+  };
+  const monitoring = { reportError: (...error) => failures.push(error) };
   const route = loadTypeScript('../src/app/api/upload/route.ts', {
-    '@/lib/monitoring.cjs': { reportError: (...error) => failures.push(error) },
+    '@/lib/monitoring.cjs': monitoring,
     '@/lib/session': { getSession: async () => ({ isLoggedIn: loggedIn }) },
     '@/lib/upload-config': {
       ...config,
@@ -37,16 +50,9 @@ function setup({ maxFileSizeBytes = 8, loggedIn = true, upload, configError } = 
         return { allowedExtensions: ['.tif'], maxFileSizeGb: 200, maxFileSizeBytes };
       },
     },
-    '@/lib/ssh': {
-      async uploadFileViaSSH(fileName, source, complete) {
-        assert.ok(source instanceof Readable);
-        if (upload) return upload();
-        const chunks = [];
-        for await (const chunk of source) chunks.push(chunk);
-        await complete;
-        stored.set(fileName, Buffer.concat(chunks).toString());
-        return { success: true, message: 'uploaded', filePath: '/uploads/' + fileName, size: stored.get(fileName).length };
-      },
+    '@/lib/ssh': ssh,
+    get '@/lib/chunked-upload'() {
+      return loadTypeScript('../src/lib/chunked-upload.ts', { './ssh': ssh, './monitoring.cjs': monitoring });
     },
   });
   return { route, stored, failures };
@@ -119,7 +125,7 @@ test('rejects unauthenticated uploads and reports an operational SFTP failure', 
 test('the upload API is unavailable when its limit is missing', async () => {
   const configError = new config.UploadConfigurationError('Set UPLOAD_MAX_FILE_SIZE_GB');
   const { route, stored } = setup({ configError });
-  assert.equal((await route.GET()).status, 503);
+  assert.equal((await route.GET(chunkRequest('GET'))).status, 503);
   assert.equal((await route.POST(multipart('12345'))).status, 503);
   assert.equal(stored.size, 0);
 });
@@ -150,4 +156,53 @@ test('disconnecting during SSH setup closes the connection without waiting for a
   controller.abort(new Error('Client disconnected'));
   await assert.rejects(upload, /Client disconnected/);
   assert.equal(closed, true);
+});
+
+function chunkRequest(method, { id, offset, body } = {}) {
+  const headers = {};
+  if (id) headers['Upload-Id'] = id;
+  if (offset !== undefined) headers['Upload-Offset'] = String(offset);
+  return new Request('http://localhost/api/upload', { method, headers, body, duplex: 'half' });
+}
+
+test('authenticates chunk creation, enforces total and assembles ordered chunks exactly once', async () => {
+  const start = (size) => chunkRequest('PUT', { body: JSON.stringify({ fileName: 'büyük.tif', size }) });
+  assert.equal((await setup({ loggedIn: false }).route.PUT(start(8))).status, 401);
+  const { route, stored } = setup();
+  assert.equal((await route.PUT(start(9))).status, 413);
+  const created = await route.PUT(start(8));
+  assert.equal(created.status, 201);
+  const { id } = await created.json();
+
+  const send = (offset, body) => route.PATCH(chunkRequest('PATCH', { id, offset, body }));
+  assert.equal((await send(4, '5678')).status, 409);
+  assert.equal((await send(0, '123456789')).status, 413);
+  assert.equal((await (await send(0, '1234')).json()).offset, 4);
+  assert.equal((await (await send(0, '1234')).json()).offset, 4);
+  assert.equal(stored.size, 0);
+  assert.equal((await (await send(4, '5678')).json()).offset, 8);
+
+  const readStatus = async () => (await route.GET(chunkRequest('GET', { id }))).json();
+  let status = await readStatus();
+  for (let attempt = 0; attempt < 10 && status.state === 'finalizing'; attempt++) {
+    await new Promise(setImmediate);
+    status = await readStatus();
+  }
+  assert.equal(status.state, 'complete');
+  assert.equal(stored.get('büyük.tif'), '12345678');
+  assert.equal((await (await send(4, '5678')).json()).offset, 8);
+  assert.equal((await route.DELETE(chunkRequest('DELETE', { id }))).status, 409);
+});
+
+test('cancellation releases a stalled chunk request without publishing a partial file', { timeout: 2000 }, async () => {
+  const { route, stored } = setup();
+  const created = await route.PUT(chunkRequest('PUT', { body: JSON.stringify({ fileName: 'canceled.tif', size: 8 }) }));
+  const { id } = await created.json();
+  const body = new ReadableStream({ start(controller) { controller.enqueue(Buffer.from('1234')); } });
+  const pending = route.PATCH(chunkRequest('PATCH', { id, offset: 0, body }));
+  await new Promise(setImmediate);
+  assert.equal((await route.DELETE(chunkRequest('DELETE', { id }))).status, 200);
+  assert.equal((await pending).status, 410);
+  assert.equal((await route.GET(chunkRequest('GET', { id }))).status, 404);
+  assert.equal(stored.size, 0);
 });

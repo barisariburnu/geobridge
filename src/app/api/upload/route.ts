@@ -1,17 +1,19 @@
 import { reportError } from '@/lib/monitoring.cjs'
-import { Readable } from 'node:stream';
+import { addAbortSignal, Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import busboy from 'busboy';
 import { NextRequest, NextResponse } from 'next/server';
 import { getSession } from '@/lib/session';
 import { uploadFileViaSSH } from '@/lib/ssh';
 import { getUploadConfig, UploadConfigurationError } from '@/lib/upload-config';
-
-class UploadRequestError extends Error {
-  constructor(message: string, readonly status = 400) {
-    super(message);
-  }
-}
+import {
+  appendUploadChunk,
+  cancelChunkedUpload,
+  getChunkedUploadStatus,
+  startChunkedUpload,
+  UPLOAD_CHUNK_BYTES,
+  UploadRequestError,
+} from '@/lib/chunked-upload';
 
 function getFileExtension(fileName: string): string {
   const lastDot = fileName.lastIndexOf('.');
@@ -22,8 +24,25 @@ function sanitizeFileName(fileName: string): string {
   // Remove path traversal attempts and dangerous characters
   return fileName
     .replace(/\.\./g, '')
-    .replace(/[<>:"|?*\x00-\x1f]/g, '')
+    .replace(/[<>:"\/\\|?*\x00-\x1f]/g, '')
     .replace(/\s+/g, '_');
+}
+
+function validateFileName(fileName: string, allowedExtensions: string[]): string {
+  const sanitized = sanitizeFileName(fileName);
+  if (!sanitized || Buffer.byteLength(sanitized) > 255) {
+    throw new UploadRequestError('Dosya adı geçersiz.');
+  }
+  if (!allowedExtensions.includes(getFileExtension(sanitized))) {
+    throw new UploadRequestError(
+      `Unsupported file type. Allowed extensions: ${allowedExtensions.join(', ')}`,
+    );
+  }
+  return sanitized;
+}
+
+function tooLarge(maxFileSizeGb: number): UploadRequestError {
+  return new UploadRequestError(`File is too large. Maximum allowed size is ${maxFileSizeGb}GB.`, 413);
 }
 
 function readRequestBody(body: ReadableStream<Uint8Array>): Readable {
@@ -75,19 +94,15 @@ async function streamUpload(request: NextRequest) {
   parser.on('file', (field, file, info) => {
     // A parser failure can close the file while SSH is still connecting.
     file.on('error', () => {});
-    file.on('limit', () => controller.abort(new UploadRequestError(
-      `File is too large. Maximum allowed size is ${config.maxFileSizeGb}GB.`,
-      413,
-    )));
+    file.on('limit', () => controller.abort(tooLarge(config.maxFileSizeGb)));
     if (field !== 'file' || !info.filename) {
       rejectForm();
       return;
     }
-    fileName = sanitizeFileName(info.filename);
-    if (!config.allowedExtensions.includes(getFileExtension(fileName))) {
-      controller.abort(new UploadRequestError(
-        `Unsupported file type. Allowed extensions: ${config.allowedExtensions.join(', ')}`,
-      ));
+    try {
+      fileName = validateFileName(info.filename, config.allowedExtensions);
+    } catch (error) {
+      controller.abort(error);
       return;
     }
     transfer = uploadFileViaSSH(fileName, file, parsed, signal);
@@ -111,12 +126,110 @@ async function streamUpload(request: NextRequest) {
   }
 }
 
-export async function GET() {
+async function readLimitedBody(request: NextRequest, maxBytes: number, signal = request.signal): Promise<Buffer> {
+  if (!request.body) throw new UploadRequestError('İstek gövdesi boş.');
+  const chunks: Buffer[] = [];
+  let size = 0;
   try {
-    return NextResponse.json({ success: true, ...getUploadConfig() });
+    for await (const chunk of addAbortSignal(signal, readRequestBody(request.body))) {
+      size += chunk.length;
+      if (size > maxBytes) throw new UploadRequestError('Yükleme parçası çok büyük.', 413);
+      chunks.push(chunk);
+    }
   } catch (error) {
-    if (!(error instanceof UploadConfigurationError)) throw error;
-    return NextResponse.json({ success: false, message: error.message }, { status: 503 });
+    if (signal.aborted) throw signal.reason;
+    throw error;
+  }
+  return Buffer.concat(chunks, size);
+}
+
+function uploadId(request: NextRequest): string {
+  const id = request.headers.get('Upload-Id');
+  if (!id) throw new UploadRequestError('Yükleme kimliği eksik.');
+  return id;
+}
+
+function uploadErrorResponse(error: unknown, request?: NextRequest) {
+  const headers = { Connection: 'close', 'Cache-Control': 'no-store' };
+  if (error instanceof UploadConfigurationError) {
+    return NextResponse.json({ success: false, message: error.message }, { status: 503, headers });
+  }
+  if (error instanceof UploadRequestError) {
+    return NextResponse.json({ success: false, message: error.message }, { status: error.status, headers });
+  }
+  if (request?.signal.aborted) {
+    return NextResponse.json({ success: false, message: 'Yükleme iptal edildi' }, { status: 400, headers });
+  }
+  reportError('OP_APP_API_UPLOAD_ROUTE_TS_1', error);
+  const message = error instanceof Error ? error.message : 'Unknown error occurred';
+  return NextResponse.json({ success: false, message: `Upload error: ${message}` }, { status: 500, headers });
+}
+
+export async function GET(request: NextRequest) {
+  try {
+    const id = request.headers.get('Upload-Id');
+    const result = id ? getChunkedUploadStatus(id) : { ...getUploadConfig(), chunkSizeBytes: UPLOAD_CHUNK_BYTES };
+    return NextResponse.json({ success: true, ...result }, { headers: { 'Cache-Control': 'no-store' } });
+  } catch (error) {
+    return uploadErrorResponse(error, request);
+  }
+}
+
+export async function PUT(request: NextRequest) {
+  try {
+    const session = await getSession();
+    if (!session.isLoggedIn) throw new UploadRequestError('Yetkisiz erişim. Lütfen giriş yapın.', 401);
+
+    const config = getUploadConfig();
+    const body = await readLimitedBody(request, 4096);
+    let metadata: { fileName?: unknown; size?: unknown };
+    try {
+      metadata = JSON.parse(body.toString('utf8'));
+    } catch {
+      throw new UploadRequestError('Geçersiz yükleme bilgisi.');
+    }
+    if (typeof metadata?.fileName !== 'string' || typeof metadata.size !== 'number' ||
+      !Number.isSafeInteger(metadata.size) || metadata.size <= 0) {
+      throw new UploadRequestError('Geçersiz yükleme bilgisi.');
+    }
+    if (metadata.size > config.maxFileSizeBytes) throw tooLarge(config.maxFileSizeGb);
+    const fileName = validateFileName(metadata.fileName, config.allowedExtensions);
+    const id = startChunkedUpload(fileName, metadata.size);
+    return NextResponse.json({ success: true, id }, { status: 201 });
+  } catch (error) {
+    return uploadErrorResponse(error, request);
+  }
+}
+
+export async function PATCH(request: NextRequest) {
+  try {
+    const id = uploadId(request);
+    const rawOffset = request.headers.get('Upload-Offset');
+    const offset = Number(rawOffset);
+    if (!rawOffset || !/^\d+$/.test(rawOffset) || !Number.isSafeInteger(offset)) {
+      throw new UploadRequestError('Yükleme parçasının konumu geçersiz.');
+    }
+    let bodyConsumed = false;
+    const nextOffset = await appendUploadChunk(id, offset, async (maxBytes, transferSignal) => {
+      const body = await readLimitedBody(request, maxBytes, AbortSignal.any([request.signal, transferSignal]));
+      bodyConsumed = true;
+      return body;
+    });
+    return NextResponse.json(
+      { success: true, offset: nextOffset },
+      bodyConsumed ? undefined : { headers: { Connection: 'close' } },
+    );
+  } catch (error) {
+    return uploadErrorResponse(error, request);
+  }
+}
+
+export async function DELETE(request: NextRequest) {
+  try {
+    cancelChunkedUpload(uploadId(request));
+    return NextResponse.json({ success: true });
+  } catch (error) {
+    return uploadErrorResponse(error, request);
   }
 }
 
@@ -149,23 +262,6 @@ export async function POST(request: NextRequest) {
       { status: 500 }
     );
   } catch (error) {
-    if (error instanceof UploadConfigurationError) {
-      return NextResponse.json(
-        { success: false, message: error.message },
-        { status: 503, headers: { Connection: 'close' } },
-      );
-    }
-    if (request.signal.aborted || error instanceof UploadRequestError) {
-      return NextResponse.json(
-        { success: false, message: error instanceof UploadRequestError ? error.message : 'Yükleme iptal edildi' },
-        { status: error instanceof UploadRequestError ? error.status : 400, headers: { Connection: 'close' } },
-      );
-    }
-    reportError('OP_APP_API_UPLOAD_ROUTE_TS_1', error);
-    const errorMessage = error instanceof Error ? error.message : 'Unknown error occurred';
-    return NextResponse.json(
-      { success: false, message: `Upload error: ${errorMessage}` },
-      { status: 500, headers: { Connection: 'close' } }
-    );
+    return uploadErrorResponse(error, request);
   }
 }

@@ -23,7 +23,7 @@ GeoBridge Uploader is an open-source Next.js application for securely uploading 
 ## How It Works
 
 1. User signs in from the web interface.
-2. File is sent to [`POST /api/upload`](src/app/api/upload/route.ts).
+2. The browser sends large files in chunks of up to 8 MiB. The upload API acknowledges each byte offset and reports when the assembled file is published. Smaller files and existing multipart API clients can use [`POST /api/upload`](src/app/api/upload/route.ts).
 3. Server connects to remote host using SSH credentials from [`.env`](.env).
 4. [`uploadFileViaSSH()`](src/lib/ssh.ts) streams the file to a temporary name in `TARGET_PATH`. If opening the file there fails and sudo is enabled, it streams to `TEMP_UPLOAD_PATH`. The complete file is then published under its final name.
 5. File listing/deletion is handled via [`/api/files`](src/app/api/files/route.ts).
@@ -134,8 +134,11 @@ Notes:
 - Session: [`GET /api/auth/session`](src/app/api/auth/session/route.ts)
 - Upload config: [`GET /api/upload`](src/app/api/upload/route.ts)
 - Upload file: [`POST /api/upload`](src/app/api/upload/route.ts)
+- Chunked upload: `PUT /api/upload` starts a transfer for a signed-in user. Send the returned transfer ID in `Upload-Id` on subsequent requests, and send `Upload-Offset` with each binary `PATCH`. Use `GET` with the ID to check completion or `DELETE` to cancel before the last chunk is accepted.
 - Files list: [`GET /api/files`](src/app/api/files/route.ts)
 - File delete: [`DELETE /api/files`](src/app/api/files/route.ts)
+
+Chunked transfers use a single running application instance and expire after five minutes without receiving a chunk. Keep the upload tab open until the file is published. An application restart interrupts active transfers.
 
 ## Security Notes
 

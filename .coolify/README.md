@@ -20,4 +20,6 @@ Production GlitchTip kurulumu ve sentetik kontrol: [MONITORING.md](MONITORING.md
 
 Üretim ortam değişkenlerinde dosya başına 200 GB için `CBS_GEOBRIDGE_UPLOADER_UPLOAD_MAX_FILE_SIZE_GB=200` girin. Node sunucusuna 48 saatlik istek süresi tanımak için `CBS_GEOBRIDGE_UPLOADER_UPLOAD_REQUEST_TIMEOUT_SECONDS=172800` girin ve uygulamayı yeniden dağıtın.
 
-Uygulamanın kullandığı Traefik yönlendiricisinde veya giriş noktasında istek gövdesini okuma süresi (`respondingTimeouts.readTimeout`) de yüklemeyi tamamlamaya yetecek kadar uzun olmalıdır. Hedef dizinde yükleme için boş alan gerekir. Sudo ile farklı bir dosya sisteminden taşıma yapılıyorsa geçici ve hedef dosya sistemlerinin her birinde dosya boyutu kadar boş alan gerekir. Dağıtımdan sonra `GET /api/upload` yanıtında `maxFileSizeGb: 200` değerini doğrulayın.
+Tarayıcı, Cloudflare üzerinden büyük dosyaları 8 MiB’a kadar olan parçalara böler. Traefik’in istek gövdesi okuma süresi, her parçanın aktarılmasına yetecek kadar uzun olmalıdır. Tek istekte multipart yükleme yapan API istemcilerinde hem Cloudflare dosya sınırı hem Traefik zaman aşımı geçerlidir.
+
+Hedef dizinde yükleme için boş alan gerekir. Sudo ile farklı bir dosya sisteminden taşıma yapılıyorsa geçici ve hedef dosya sistemlerinin her birinde dosya boyutu kadar boş alan gerekir. Dağıtımdan sonra `GET /api/upload` yanıtında `maxFileSizeGb: 200` ve `chunkSizeBytes: 8388608` değerlerini doğrulayın.
