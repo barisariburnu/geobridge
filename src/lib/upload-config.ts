@@ -21,7 +21,7 @@ const DEFAULT_ALLOWED_EXTENSIONS = [
   '.zip',
 ];
 
-const DEFAULT_MAX_FILE_SIZE_GB = 50;
+export class UploadConfigurationError extends Error {}
 
 function normalizeExtension(ext: string): string | null {
   const cleaned = ext.trim().toLowerCase();
@@ -46,14 +46,12 @@ export function getAllowedExtensions(): string[] {
 
 export function getMaxFileSizeBytes(): number {
   const rawGb = process.env.UPLOAD_MAX_FILE_SIZE_GB;
-  if (!rawGb) return DEFAULT_MAX_FILE_SIZE_GB * 1024 * 1024 * 1024;
-
-  const parsedGb = Number(rawGb);
-  if (!Number.isFinite(parsedGb) || parsedGb <= 0) {
-    return DEFAULT_MAX_FILE_SIZE_GB * 1024 * 1024 * 1024;
+  const bytes = Math.floor(Number(rawGb) * 1024 ** 3);
+  // The multipart parser uses one additional byte to detect overflow.
+  if (!Number.isSafeInteger(bytes + 1) || bytes <= 0) {
+    throw new UploadConfigurationError('UPLOAD_MAX_FILE_SIZE_GB must be set to a positive file size in GB.');
   }
-
-  return Math.floor(parsedGb * 1024 * 1024 * 1024);
+  return bytes;
 }
 
 export function getUploadConfig() {
@@ -63,6 +61,6 @@ export function getUploadConfig() {
   return {
     allowedExtensions,
     maxFileSizeBytes,
-    maxFileSizeGb: Number((maxFileSizeBytes / 1024 / 1024 / 1024).toFixed(2)),
+    maxFileSizeGb: maxFileSizeBytes / 1024 ** 3,
   };
 }

@@ -23,9 +23,10 @@ COPY --from=builder /app/.next/static ./.next/static
 
 COPY --from=builder /app/src/lib/monitoring.cjs ./src/lib/monitoring.cjs
 COPY --from=builder /app/scripts/monitoring-check.mjs ./scripts/monitoring-check.mjs
+COPY --from=builder /app/scripts/upload-http-timeout.mjs ./scripts/upload-http-timeout.mjs
 COPY --from=builder /app/node_modules/@sentry ./node_modules/@sentry
 EXPOSE 3000
-CMD ["node", "server.js"]
+CMD ["node", "--import", "./scripts/upload-http-timeout.mjs", "server.js"]
 
 # Immutable runtime identity is added after expensive install/build layers.
 ARG MONITORING_SOURCE_REVISION

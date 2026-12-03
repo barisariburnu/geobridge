@@ -25,15 +25,13 @@ GeoBridge Uploader is an open-source Next.js application for securely uploading 
 1. User signs in from the web interface.
 2. File is sent to [`POST /api/upload`](src/app/api/upload/route.ts).
 3. Server connects to remote host using SSH credentials from [`.env`](.env).
-4. Upload flow in [`uploadFileViaSSH()`](src/lib/ssh.ts:210):
-   - First tries direct write into `TARGET_PATH`.
-   - If permission fails and sudo is enabled, uploads to `TEMP_UPLOAD_PATH` then moves with sudo.
+4. [`uploadFileViaSSH()`](src/lib/ssh.ts) streams the file to a temporary name in `TARGET_PATH`. If opening the file there fails and sudo is enabled, it streams to `TEMP_UPLOAD_PATH`. The complete file is then published under its final name.
 5. File listing/deletion is handled via [`/api/files`](src/app/api/files/route.ts).
 6. Upload constraints are resolved from [`.env`](.env) through [`getUploadConfig()`](src/lib/upload-config.ts:53).
 
 ## Requirements
 
-- Node.js 18+
+- Node.js 20.9+
 - Bun or npm
 - SSH access to target Linux server
 - Write access to `TARGET_PATH`, or sudo permissions for fallback flow
@@ -78,9 +76,12 @@ SUDO_PASSWORD=
 TEMP_UPLOAD_PATH=/tmp
 
 # Upload constraints
-UPLOAD_MAX_FILE_SIZE_GB=50
+UPLOAD_MAX_FILE_SIZE_GB=200
+UPLOAD_REQUEST_TIMEOUT_SECONDS=172800
 UPLOAD_ALLOWED_EXTENSIONS=.tif,.tiff,.geotiff,.shp,.shx,.dbf,.prj,.cpg,.qix,.ecw,.jp2,.png,.jpg,.jpeg,.geojson,.json,.gml,.kml,.kmz,.zip
 ```
+
+`UPLOAD_MAX_FILE_SIZE_GB` is required. The server converts the configured value to bytes using 1 GB = 1024³ bytes. The Docker server uses `UPLOAD_REQUEST_TIMEOUT_SECONDS` to extend the request timeout for long uploads. Configure any reverse proxy with a matching request-body timeout.
 
 ## Scripts
 

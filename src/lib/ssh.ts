@@ -1,5 +1,8 @@
-import { Client, ConnectConfig } from 'ssh2';
-import { Readable } from 'stream';
+import { Client, ConnectConfig, SFTPWrapper } from 'ssh2';
+import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 import { existsSync, readFileSync } from 'fs';
 
 interface SSHConfig {
@@ -135,7 +138,7 @@ function parseLsOutput(output: string): FileListItem[] {
     const date = `${parts[5]} ${parts[6]} ${parts[7]}`;
     const name = parts.slice(8).join(' ');
 
-    if (name !== '.' && name !== '..') {
+    if (name !== '.' && name !== '..' && !/^\.geobridge-upload-[\da-f-]{36}\.part$/.test(name)) {
       files.push({ name, size, modifiedDate: date, isDirectory });
     }
   }
@@ -163,6 +166,7 @@ function executeCommand(conn: Client, command: string): Promise<{ code: number; 
       stream.stderr.on('data', (data: Buffer) => {
         output += data.toString();
       });
+      stream.on('error', reject);
       stream.on('close', (code: number) => {
         resolve({ code: code ?? 1, output });
       });
@@ -170,137 +174,141 @@ function executeCommand(conn: Client, command: string): Promise<{ code: number; 
   });
 }
 
-function uploadBufferToPath(conn: Client, fileBuffer: Buffer, destinationPath: string, onProgress?: (progress: number) => void): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const readable = new Readable();
-    readable.push(fileBuffer);
-    readable.push(null);
-
-    const totalSize = fileBuffer.length;
-    let uploadedSize = 0;
-
-    conn.sftp((err, sftp) => {
-      if (err) return reject(new Error(`SFTP hatası: ${err.message}`));
-
-      const writeStream = sftp.createWriteStream(destinationPath, {
-        flags: 'w',
-        mode: 0o644,
-      });
-
-      writeStream.on('close', () => {
-        onProgress?.(100);
-        resolve();
-      });
-
-      writeStream.on('error', (writeErr) => {
-        reject(new Error(`Dosya yazma hatası: ${writeErr.message}`));
-      });
-
-      readable.on('data', (chunk) => {
-        uploadedSize += chunk.length;
-        const progress = Math.round((uploadedSize / totalSize) * 100);
-        onProgress?.(progress);
-      });
-
-      readable.pipe(writeStream);
-    });
+async function waitForSSH<T>(operation: Promise<T>, signal: AbortSignal): Promise<T> {
+  let onAbort: () => void = () => {};
+  const canceled = new Promise<never>((_resolve, reject) => {
+    onAbort = () => reject(signal.reason);
+    signal.addEventListener('abort', onAbort, { once: true });
+    if (signal.aborted) onAbort();
   });
+  try {
+    return await Promise.race([operation, canceled]);
+  } finally {
+    signal.removeEventListener('abort', onAbort);
+  }
 }
 
-export async function uploadFileViaSSH(fileName: string, fileBuffer: Buffer, onProgress?: (progress: number) => void): Promise<UploadResult> {
+async function openUploadStream(sftp: SFTPWrapper, path: string, signal: AbortSignal) {
+  // Check write permissions before attaching the non-replayable HTTP stream.
+  const opening = new Promise<Buffer>((resolve, reject) => {
+    sftp.open(path, 'wx', 0o600, (error, handle) => error ? reject(error) : resolve(handle));
+  });
+  const handle = await waitForSSH(opening, signal);
+  return sftp.createWriteStream(path, { handle });
+}
+
+export async function uploadFileViaSSH(
+  fileName: string,
+  source: Readable,
+  multipartComplete: Promise<void>,
+  requestSignal: AbortSignal,
+): Promise<UploadResult & { size: number }> {
   const config = getSSHConfig();
   validateSSHConfig(config);
 
   const targetPathRaw = process.env.TARGET_PATH || '~/workspace/geoserver-docker/geoserver_data/uploads';
   const targetPath = expandPath(targetPathRaw, config.username);
-  const targetFilePath = `${targetPath.replace(/\/$/, '')}/${fileName}`;
-  const tempFilePath = `${config.tempUploadPath.replace(/\/$/, '')}/geoserver-upload-${Date.now()}-${fileName}`;
+  const stageName = `.geobridge-upload-${randomUUID()}.part`;
+  const targetDirectory = targetPath.replace(/\/$/, '');
+  const targetFilePath = `${targetDirectory}/${fileName}`;
+  const targetStagePath = `${targetDirectory}/${stageName}`;
+  const tempStagePath = `${config.tempUploadPath.replace(/\/$/, '')}/${stageName}`;
+  const conn = new Client();
+  const connectionLost = new AbortController();
+  const signal = AbortSignal.any([requestSignal, connectionLost.signal]);
+  const setupSignal = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
+  const attemptedStagePaths = new Set<string>();
+  let openedStagePath: string | undefined;
+  let targetStageNeedsSudoCleanup = false;
+  let published = false;
 
-  return new Promise((resolve, reject) => {
-    const conn = new Client();
-    let settled = false;
-    const finishResolve = (value: UploadResult) => {
-      if (!settled) {
-        settled = true;
-        conn.end();
-        resolve(value);
+  attachKeyboardInteractiveHandler(conn, config);
+  conn.on('error', (error) => connectionLost.abort(new Error(`SSH bağlantı hatası: ${error.message}`)));
+  conn.once('close', () => connectionLost.abort(new Error('SSH bağlantısı kapandı')));
+
+  try {
+    signal.throwIfAborted();
+    const ready = once(conn, 'ready', { signal: setupSignal });
+    try {
+      conn.connect(buildConnectConfig(config));
+    } catch (error) {
+      connectionLost.abort(error);
+      await ready.catch(() => {});
+      throw error;
+    }
+    await ready;
+    const sftpOpening = new Promise<SFTPWrapper>((resolve, reject) => {
+      conn.sftp((error, channel) => error ? reject(error) : resolve(channel));
+    });
+    const sftp = await waitForSSH(sftpOpening, setupSignal);
+
+    let destination: Awaited<ReturnType<typeof openUploadStream>>;
+    try {
+      const mkdir = await waitForSSH(executeCommand(conn, `mkdir -p -- ${shellEscape(targetPath)}`), setupSignal);
+      if (mkdir.code !== 0) throw new Error(`Hedef dizin oluşturulamadı. ${mkdir.output}`);
+      attemptedStagePaths.add(targetStagePath);
+      destination = await openUploadStream(sftp, targetStagePath, setupSignal);
+      openedStagePath = targetStagePath;
+    } catch (error) {
+      setupSignal.throwIfAborted();
+      if (!config.sudoEnabled) throw error;
+      const mkdir = await waitForSSH(executeCommand(conn, `mkdir -p -- ${shellEscape(config.tempUploadPath)}`), setupSignal);
+      if (mkdir.code !== 0) throw new Error(`Geçici dizin oluşturulamadı. ${mkdir.output}`);
+      attemptedStagePaths.add(tempStagePath);
+      destination = await openUploadStream(sftp, tempStagePath, setupSignal);
+      openedStagePath = tempStagePath;
+    }
+
+    // ssh2 finishes writes before the SFTP server acknowledges closing the file.
+    await Promise.all([pipeline(source, destination, { signal }), once(destination, 'close', { signal })]);
+    await multipartComplete;
+    signal.throwIfAborted();
+
+    const publish = `chmod 644 -- ${shellEscape(targetStagePath)} && mv -fT -- ${shellEscape(targetStagePath)} ${shellEscape(targetFilePath)}`;
+    let usedSudo = openedStagePath !== targetStagePath;
+    if (!usedSudo) {
+      const result = await executeCommand(conn, publish);
+      if (result.code !== 0 && !config.sudoEnabled) {
+        throw new Error(`Dosya hedefe taşınamadı. ${result.output}`);
       }
-    };
-    const finishReject = (error: Error) => {
-      if (!settled) {
-        settled = true;
-        conn.end();
-        reject(error);
+      usedSudo = result.code !== 0;
+    }
+    if (usedSudo) {
+      signal.throwIfAborted();
+      targetStageNeedsSudoCleanup = true;
+      if (openedStagePath !== targetStagePath) {
+        const prepare = `mkdir -p -- ${shellEscape(targetPath)} && mv -fT -- ${shellEscape(openedStagePath)} ${shellEscape(targetStagePath)}`;
+        const result = await executeCommand(conn, buildSudoCommand(prepare, config));
+        if (result.code !== 0) throw new Error(`Dosya hedef dizinde hazırlanamadı. ${result.output}`);
+        signal.throwIfAborted();
       }
+      const result = await executeCommand(conn, buildSudoCommand(publish, config));
+      if (result.code !== 0) throw new Error(`Dosya sudo ile taşınamadı. ${result.output}`);
+    }
+    published = true;
+    return {
+      success: true,
+      message: usedSudo ? 'Dosya sudo ile hedef klasöre taşındı' : 'Dosya başarıyla hedef klasöre yüklendi',
+      filePath: targetFilePath,
+      size: destination.bytesWritten,
     };
-
-    attachKeyboardInteractiveHandler(conn, config);
-
-    conn.on('ready', async () => {
+  } catch (error) {
+    throw signal.aborted ? signal.reason : error;
+  } finally {
+    if (!published && !connectionLost.signal.aborted) {
       try {
-        const mkTarget = await executeCommand(conn, `mkdir -p ${shellEscape(targetPath)}`);
-        let directUploadError: string | null = null;
-
-        if (mkTarget.code === 0) {
-          try {
-            await uploadBufferToPath(conn, fileBuffer, targetFilePath, onProgress);
-            return finishResolve({
-              success: true,
-              message: 'Dosya başarıyla hedef klasöre yüklendi',
-              filePath: targetFilePath,
-            });
-          } catch (error) {
-            const message = error instanceof Error ? error.message : 'Bilinmeyen hata';
-            directUploadError = message;
-
-            if (!config.sudoEnabled) {
-              return finishReject(new Error(`Doğrudan yükleme başarısız: ${message}`));
-            }
-          }
-        } else if (!config.sudoEnabled) {
-          return finishReject(
-            new Error(`Hedef dizin oluşturulamadı/yazılamıyor ve sudo kapalı. Ayrıntı: ${mkTarget.output}`)
-          );
+        const cleanupSignal = AbortSignal.any([connectionLost.signal, AbortSignal.timeout(10_000)]);
+        for (const path of attemptedStagePaths) {
+          await waitForSSH(executeCommand(conn, `rm -f -- ${shellEscape(path)}`), cleanupSignal);
         }
-
-        if (!config.sudoEnabled) {
-          return finishReject(new Error('Yükleme başarısız ve sudo kapalı'));
+        if (targetStageNeedsSudoCleanup) {
+          const cleanup = buildSudoCommand(`rm -f -- ${shellEscape(targetStagePath)}`, config);
+          await waitForSSH(executeCommand(conn, cleanup), cleanupSignal);
         }
-
-        const mkTemp = await executeCommand(conn, `mkdir -p ${shellEscape(config.tempUploadPath)}`);
-        if (mkTemp.code !== 0) {
-          return finishReject(new Error(`Geçici dizin oluşturulamadı. ${mkTemp.output}`));
-        }
-
-        await uploadBufferToPath(conn, fileBuffer, tempFilePath, onProgress);
-
-        const moveCmd = buildSudoCommand(
-          `mkdir -p ${shellEscape(targetPath)} && mv -f ${shellEscape(tempFilePath)} ${shellEscape(targetFilePath)} && chmod 644 ${shellEscape(targetFilePath)}`,
-          config
-        );
-        const moveRes = await executeCommand(conn, moveCmd);
-        if (moveRes.code !== 0) {
-          const directDetail = directUploadError ? ` | Doğrudan yükleme hatası: ${directUploadError}` : '';
-          return finishReject(new Error(`Dosya sudo ile taşınamadı. ${moveRes.output}${directDetail}`));
-        }
-
-        finishResolve({
-          success: true,
-          message: 'Dosya geçici dizine yüklenip sudo ile hedef klasöre taşındı',
-          filePath: targetFilePath,
-        });
-      } catch (error) {
-        const message = error instanceof Error ? error.message : 'Bilinmeyen hata';
-        finishReject(new Error(message));
-      }
-    });
-
-    conn.on('error', (err) => {
-      finishReject(new Error(`SSH bağlantı hatası: ${err.message}`));
-    });
-
-    conn.connect(buildConnectConfig(config));
-  });
+      } catch { /* If SSH failed, the incomplete file retains its staging name. */ }
+    }
+    conn.end();
+  }
 }
 
 export async function listUploadedFiles(): Promise<FileListItem[]> {

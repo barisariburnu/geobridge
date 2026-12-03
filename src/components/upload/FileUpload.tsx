@@ -29,8 +29,6 @@ const DEFAULT_ALLOWED_EXTENSIONS = [
   '.zip'
 ];
 
-const DEFAULT_MAX_FILE_SIZE_BYTES = 50 * 1024 * 1024 * 1024; // 50GB
-
 function getFileExtension(fileName: string): string {
   const lastDot = fileName.lastIndexOf('.');
   return lastDot !== -1 ? fileName.substring(lastDot).toLowerCase() : '';
@@ -61,7 +59,7 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
   const [progress, setProgress] = useState(0);
   const [message, setMessage] = useState<{ type: 'success' | 'error'; text: string } | null>(null);
   const [allowedExtensions, setAllowedExtensions] = useState<string[]>(DEFAULT_ALLOWED_EXTENSIONS);
-  const [maxFileSizeBytes, setMaxFileSizeBytes] = useState<number>(DEFAULT_MAX_FILE_SIZE_BYTES);
+  const [maxFileSizeBytes, setMaxFileSizeBytes] = useState<number | null>(null);
 
   useEffect(() => {
     const loadUploadConfig = async () => {
@@ -69,17 +67,15 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
         const response = await fetch('/api/upload');
         const data = await response.json();
 
-        if (data?.success) {
-          if (Array.isArray(data.allowedExtensions) && data.allowedExtensions.length > 0) {
-            setAllowedExtensions(data.allowedExtensions);
-          }
-
-          if (typeof data.maxFileSizeBytes === 'number' && data.maxFileSizeBytes > 0) {
-            setMaxFileSizeBytes(data.maxFileSizeBytes);
-          }
+        if (!response.ok || !data?.success || !Number.isSafeInteger(data.maxFileSizeBytes) || data.maxFileSizeBytes <= 0) {
+          throw new Error(data?.message || 'Could not load the upload limit.');
         }
-      } catch {
-        // keep defaults
+        if (Array.isArray(data.allowedExtensions) && data.allowedExtensions.length > 0) {
+          setAllowedExtensions(data.allowedExtensions);
+        }
+        setMaxFileSizeBytes(data.maxFileSizeBytes);
+      } catch (error) {
+        setMessage({ type: 'error', text: error instanceof Error ? error.message : 'Could not load the upload limit.' });
       }
     };
 
@@ -87,6 +83,7 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
   }, []);
 
   const onDrop = useCallback((acceptedFiles: File[]) => {
+    if (maxFileSizeBytes === null) return;
     setMessage(null);
     const validFiles: File[] = [];
 
@@ -123,6 +120,7 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
     onDrop,
     multiple: true,
     accept: dropzoneAccept,
+    disabled: maxFileSizeBytes === null,
   });
 
   const removeFile = (index: number) => {
@@ -188,7 +186,7 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
   return (
     <div className="space-y-4">
       {/* Dropzone */}
-      <div
+      {maxFileSizeBytes !== null ? <div
         {...getRootProps()}
         className={`
           border-2 border-dashed rounded-lg p-8 text-center cursor-pointer transition-colors
@@ -215,7 +213,7 @@ export function FileUpload({ onUploadSuccess }: FileUploadProps) {
             </p>
           </div>
         )}
-      </div>
+      </div> : !message && <p role="status">Loading upload limit…</p>}
 
       {/* Message */}
       {message && (
