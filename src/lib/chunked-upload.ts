@@ -1,7 +1,6 @@
 import { createHash, randomUUID } from 'node:crypto';
-import { PassThrough } from 'node:stream';
 import { reportError } from './monitoring.cjs';
-import { uploadFileViaSSH } from './ssh';
+import { createChunkedSftpUpload } from './ssh';
 
 export const UPLOAD_CHUNK_BYTES = 8 * 1024 ** 2;
 export const UPLOAD_SESSION_IDLE_SECONDS = 24 * 60 * 60;
@@ -42,28 +41,63 @@ export class UploadRequestError extends Error {
 }
 
 interface Transfer {
-  stream: PassThrough;
+  fileName: string;
+  target: ReturnType<typeof createChunkedSftpUpload>;
   controller: AbortController;
-  state: 'receiving' | 'finalizing' | 'complete' | 'failed';
+  state: 'receiving' | 'finalizing' | 'complete' | 'paused';
   size: number;
   offset: number;
   busy: boolean;
   checksum: UploadChecksum;
+  issue?: string;
+  writing?: Promise<void>;
+  disposing?: Promise<void>;
   timer?: ReturnType<typeof setTimeout>;
 }
 
 const transfers = new Map<string, Transfer>();
 
-function stopTransfer(transfer: Transfer) {
+async function stopTransfer(transfer: Transfer) {
   transfer.controller.abort(new UploadRequestError('Yükleme oturumu kapatıldı.', 410));
-  transfer.stream.destroy();
+  transfer.disposing ??= (async () => {
+    await transfer.writing?.catch(() => {});
+    await transfer.target.discard();
+  })().finally(() => { transfer.disposing = undefined; });
+  await transfer.disposing;
+}
+
+function sftpError(error: unknown, finalizing = false): UploadRequestError {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === 'ENOSPC' || code === 'EDQUOT' ||
+    (error instanceof Error && /no space left on device|disk quota exceeded/i.test(error.message))) {
+    return new UploadRequestError('SFTP diskinde veya kotasında yeterli boş alan yok. Aktarılan bölüm saklandı.', 507);
+  }
+  if (code === 'EACCES' || Number(code) === 3) {
+    return new UploadRequestError('SFTP dizinine yazma izni yok. Sunucu izinlerini kontrol edin.', 403);
+  }
+  if (code === 'UPLOAD_STAGE_LOST' || Number(code) === 2) {
+    return new UploadRequestError('SFTP sunucusundaki geçici dosya eksik. Kaydedilen konum doğrulanamadı.', 422);
+  }
+  if (finalizing && code === 'UPLOAD_PUBLISH_FAILED') {
+    return new UploadRequestError('Tam dosya aktarıldı ancak hedef dizine taşınamadı. Alan ve izinleri kontrol edip yeniden deneyin.', 503);
+  }
+  return new UploadRequestError('SFTP bağlantısı veya yazma işlemi kesildi. Onaylanan bölüm saklandı.', 503);
+}
+
+function reportSftpFailure(error: unknown, operation: 'write' | 'publish' | 'discard') {
+  const reason = sftpError(error, operation === 'publish');
+  console.warn('[GeoBridge upload]', operation, reason.status);
+  reportError('SSH_UPLOAD_FAILURE', error);
+  return reason;
 }
 
 function expireTransfer(id: string, transfer: Transfer) {
   clearTimeout(transfer.timer);
   transfer.timer = setTimeout(() => {
     transfers.delete(id);
-    if (transfer.state === 'receiving') stopTransfer(transfer);
+    if (transfer.state !== 'complete') {
+      void stopTransfer(transfer).catch(error => reportSftpFailure(error, 'discard'));
+    }
   }, SESSION_IDLE_MS);
   transfer.timer.unref();
 }
@@ -81,54 +115,60 @@ export function startChunkedUpload(fileName: string, size: number, requestId?: s
     : randomUUID();
   if (transfers.has(id)) return id;
 
+  if (Array.from(transfers.values()).some(transfer => transfer.state !== 'complete' && transfer.fileName === fileName)) {
+    throw new UploadRequestError('Aynı hedef adıyla kayıtlı bir yükleme var. O yüklemeyi sürdürün veya iptal edin.', 409);
+  }
   const activeCount = Array.from(transfers.values()).filter(({ state }) => (
-    state === 'receiving' || state === 'finalizing'
+    state !== 'complete'
   )).length;
   if (activeCount >= MAX_ACTIVE_UPLOADS) {
     throw new UploadRequestError('Çok fazla dosya yükleniyor. Lütfen tekrar deneyin.', 429);
   }
 
   // This token authorizes one transfer, including uploads that outlast the login cookie.
-  const stream = new PassThrough();
   const controller = new AbortController();
   const transfer: Transfer = {
-    stream, controller, state: 'receiving', size, offset: 0, busy: false, checksum: new UploadChecksum(),
+    target: createChunkedSftpUpload(fileName, randomUUID(), size),
+    fileName, controller, state: 'receiving', size, offset: 0, busy: false, checksum: new UploadChecksum(),
   };
   transfers.set(id, transfer);
   expireTransfer(id, transfer);
-  stream.on('error', () => {});
-
-  void uploadFileViaSSH(fileName, stream, Promise.resolve(), controller.signal).then((result) => {
-    if (!result.success) throw new Error(result.message);
-    if (controller.signal.aborted) return;
-    transfer.state = 'complete';
-    expireTransfer(id, transfer);
-  }).catch((error) => {
-    transfer.state = 'failed';
-    stream.destroy();
-    if (!controller.signal.aborted) {
-      reportError('OP_APP_API_UPLOAD_ROUTE_TS_1', error);
-      expireTransfer(id, transfer);
-    }
-  });
 
   return id;
 }
 
 export function getChunkedUploadStatus(id: string) {
-  const { state, offset, checksum } = getTransfer(id);
-  return { state, offset, checksum: checksum.digest(), checksumBlockBytes: UPLOAD_CHUNK_BYTES };
+  const { state, offset, checksum, controller, issue } = getTransfer(id);
+  controller.signal.throwIfAborted();
+  return { state, offset, checksum: checksum.digest(), checksumBlockBytes: UPLOAD_CHUNK_BYTES, issue };
 }
 
-export function cancelChunkedUpload(id: string) {
+export async function cancelChunkedUpload(id: string) {
   const transfer = getTransfer(id);
-  if (transfer.state !== 'receiving') {
-    throw new UploadRequestError('Dosyanın tüm parçaları işlendi veya yükleme sona erdi.', 409);
+  if (transfer.state === 'finalizing' || transfer.state === 'complete') {
+    throw new UploadRequestError('Dosya hedefe taşınıyor veya yükleme tamamlandı.', 409);
   }
 
+  try {
+    await stopTransfer(transfer);
+    clearTimeout(transfer.timer);
+    if (transfers.get(id) === transfer) transfers.delete(id);
+  } catch (error) {
+    throw reportSftpFailure(error, 'discard');
+  }
+}
+
+function publishTransfer(id: string, transfer: Transfer) {
+  transfer.state = 'finalizing';
+  transfer.issue = undefined;
   clearTimeout(transfer.timer);
-  transfers.delete(id);
-  stopTransfer(transfer);
+  const signal = AbortSignal.any([transfer.controller.signal, AbortSignal.timeout(FINALIZATION_TIMEOUT_MS)]);
+  void transfer.target.publish(signal).then(() => {
+    transfer.state = 'complete';
+  }).catch(error => {
+    transfer.state = 'paused';
+    transfer.issue = reportSftpFailure(error, 'publish').message;
+  }).finally(() => expireTransfer(id, transfer));
 }
 
 export async function appendUploadChunk(
@@ -137,7 +177,11 @@ export async function appendUploadChunk(
   readChunk: (maxBytes: number, signal: AbortSignal) => Promise<Buffer>,
 ) {
   const transfer = getTransfer(id);
-  if (transfer.state === 'failed') throw new UploadRequestError('SFTP aktarımı tamamlanamadı.', 502);
+  transfer.controller.signal.throwIfAborted();
+  if (offset === transfer.size && offset === transfer.offset) {
+    if (transfer.state === 'paused') publishTransfer(id, transfer);
+    return offset;
+  }
   if (offset < transfer.offset) return transfer.offset;
   if (transfer.busy || transfer.state !== 'receiving' || offset !== transfer.offset) {
     throw new UploadRequestError('Yükleme parçasının konumu geçersiz veya başka bir parça işleniyor.', 409);
@@ -153,25 +197,20 @@ export async function appendUploadChunk(
     if (chunk.length === 0) throw new UploadRequestError('Yükleme parçası boş.');
 
     transfer.controller.signal.throwIfAborted();
-    await new Promise<void>((resolve, reject) => {
-      transfer.stream.write(chunk, (error) => error ? reject(error) : resolve());
-    });
+    transfer.writing = transfer.target.write(offset, chunk, transfer.controller.signal);
+    try {
+      await transfer.writing;
+    } catch (error) {
+      transfer.controller.signal.throwIfAborted();
+      throw reportSftpFailure(error, 'write');
+    } finally {
+      transfer.writing = undefined;
+    }
     transfer.controller.signal.throwIfAborted();
     transfer.checksum.update(chunk);
     transfer.offset += chunk.length;
-    if (transfer.offset === transfer.size) {
-      transfer.state = 'finalizing';
-      clearTimeout(transfer.timer);
-      transfer.timer = setTimeout(() => {
-        transfer.state = 'failed';
-        stopTransfer(transfer);
-        expireTransfer(id, transfer);
-      }, FINALIZATION_TIMEOUT_MS);
-      transfer.timer.unref();
-      transfer.stream.end();
-    } else {
-      expireTransfer(id, transfer);
-    }
+    if (transfer.offset === transfer.size) publishTransfer(id, transfer);
+    else expireTransfer(id, transfer);
     return transfer.offset;
   } finally {
     transfer.busy = false;

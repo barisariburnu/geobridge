@@ -138,7 +138,7 @@ Notes:
 - Files list: [`GET /api/files`](src/app/api/files/route.ts)
 - File delete: [`DELETE /api/files`](src/app/api/files/route.ts)
 
-Chunked transfers use a single running application instance. If the connection drops, the browser checks which bytes the server received and reduces the size of subsequent requests when needed. On HTTPS, reopen the app in the same browser and select the original file to resume within 24 hours. The browser verifies the already uploaded prefix before resuming after a reload. Keep the tab open for automatic retry. An application restart clears active transfer sessions.
+Chunked transfers use a single running application instance. The server acknowledges a chunk after SFTP confirms its write and close. If the SFTP connection drops, a retry reopens the same staged file and rewrites from the last confirmed byte. If publication fails after all bytes are staged, retrying runs only the publication step. On HTTPS, reopen the app in the same browser and select the original file to resume within 24 hours. The browser verifies the uploaded prefix after a reload. Keep the tab open for automatic retry. An application restart clears active transfer sessions.
 
 ## Security Notes
 

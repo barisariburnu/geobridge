@@ -6,7 +6,8 @@ const REQUEST_TIMEOUT_MS = 45_000;
 interface UploadResponse {
   id?: string;
   offset?: number;
-  state?: 'receiving' | 'finalizing' | 'complete' | 'failed';
+  state?: 'receiving' | 'finalizing' | 'complete' | 'paused' | 'failed';
+  issue?: string;
   checksum?: string;
   checksumBlockBytes?: number;
 }
@@ -17,7 +18,7 @@ class UploadRequestFailure extends Error {
   }
 
   get retryable(): boolean {
-    return [0, 408, 409, 413, 425, 429].includes(this.status) || this.status >= 500;
+    return [0, 408, 409, 413, 425, 429].includes(this.status) || (this.status >= 500 && this.status !== 507);
   }
 }
 
@@ -170,9 +171,11 @@ export async function uploadInChunks(
       status = await retry(() => check(savedId), 4);
     } catch (error) {
       if (!(error instanceof UploadRequestFailure) || ![404, 410].includes(error.status)) throw error;
-      saved = undefined;
+      throw new Error('The previous upload session is unavailable. Discard its saved entry to start a new upload.');
     }
-    if (status?.state === 'failed') saved = undefined;
+    if (status?.state === 'failed') {
+      throw new Error('The previous upload session failed. Discard its saved entry to start a new upload.');
+    }
     if (status && saved && verifiedFiles.get(file) !== savedId) {
       await verifyPrefix(file, status, signal, onProgress);
     }
@@ -211,6 +214,12 @@ export async function uploadInChunks(
   if (status) acknowledge(status.offset);
 
   try {
+    if (status?.state === 'paused' && offset === file.size) {
+      await retry(() => send({
+        method: 'PATCH',
+        headers: { ...headers, 'Upload-Offset': String(offset) },
+      }), 4);
+    }
     while (offset < file.size) {
       const end = Math.min(offset + chunkBytes, file.size);
       const started = performance.now();
@@ -246,6 +255,9 @@ export async function uploadInChunks(
       if (current.state === 'complete') {
         storage.delete(key);
         return;
+      }
+      if (current.state === 'paused') {
+        throw new Error(current.issue || 'The file is staged. Click Upload again to retry publishing it.');
       }
       if (current.state !== 'finalizing') throw new Error('The server could not finish the SFTP transfer.');
       await wait(2000, signal);

@@ -25,10 +25,19 @@ function loadTypeScript(path, dependencies = {}) {
 
 const config = loadTypeScript('../src/lib/upload-config.ts');
 
-function setup({ maxFileSizeBytes = 8, loggedIn = true, upload, configError } = {}) {
+function setup({ maxFileSizeBytes = 8, loggedIn = true, upload, configError, chunkedUpload } = {}) {
   const stored = new Map();
   const failures = [];
   const ssh = {
+    createChunkedSftpUpload: chunkedUpload ?? ((fileName, _id, size) => {
+      const staged = Buffer.alloc(size);
+      return {
+        async write(offset, bytes) { bytes.copy(staged, offset); },
+        async publish() { stored.set(fileName, staged.toString()); },
+        async discard() {},
+        close() {},
+      };
+    }),
     async uploadFileViaSSH(fileName, source, complete, signal) {
       assert.ok(source instanceof Readable);
       if (upload) return upload();
@@ -209,6 +218,69 @@ test('cancellation releases a stalled chunk request without publishing a partial
   assert.equal((await pending).status, 410);
   assert.equal((await route.GET(chunkRequest('GET', { id }))).status, 404);
   assert.equal(stored.size, 0);
+});
+
+test('a failed SFTP write preserves the preceding confirmed offset and the same upload can continue', async () => {
+  const bytes = Buffer.alloc(8);
+  const offsets = [];
+  let published = false;
+  const { route } = setup({
+    chunkedUpload: () => ({
+      async write(offset, chunk) {
+        offsets.push(offset);
+        if (offsets.length === 2) {
+          chunk.copy(bytes, offset, 0, 2);
+          throw new Error('Connection reset after a partial remote write');
+        }
+        chunk.copy(bytes, offset);
+      },
+      async publish() { published = true; },
+      async discard() { assert.fail('A connection failure must preserve staging'); },
+      close() {},
+    }),
+  });
+  const created = await route.PUT(chunkRequest('PUT', { body: JSON.stringify({ fileName: 'resume.tif', size: 8 }) }));
+  const { id } = await created.json();
+  const write = (offset, body) => route.PATCH(chunkRequest('PATCH', { id, offset, body }));
+  assert.equal((await write(0, '1234')).status, 200);
+  assert.equal((await write(4, '5678')).status, 503);
+  const checkpoint = await (await route.GET(chunkRequest('GET', { id }))).json();
+  assert.equal(checkpoint.offset, 4);
+  assert.equal(checkpoint.state, 'receiving');
+  assert.equal(published, false);
+  assert.equal((await write(4, '5678')).status, 200);
+  await new Promise(setImmediate);
+  assert.equal(published, true);
+  assert.equal(bytes.toString(), '12345678');
+  assert.deepEqual(offsets, [0, 4, 4]);
+});
+
+test('retrying finalization publishes the staged file without asking for its bytes again', async () => {
+  let writes = 0;
+  let publishes = 0;
+  const { route } = setup({
+    chunkedUpload: () => ({
+      async write() { writes++; },
+      async publish() {
+        if (++publishes === 1) throw Object.assign(new Error('disk full'), { code: 'ENOSPC' });
+      },
+      async discard() { assert.fail('A publish failure must preserve staging'); },
+    }),
+  });
+  const creation = await route.PUT(chunkRequest('PUT', { body: JSON.stringify({ fileName: 'pending.tif', size: 8 }) }));
+  const { id } = await creation.json();
+  assert.equal((await route.PATCH(chunkRequest('PATCH', { id, offset: 0, body: '12345678' }))).status, 200);
+  await new Promise(setImmediate);
+  const readStatus = async () => (await route.GET(chunkRequest('GET', { id }))).json();
+  const paused = await readStatus();
+  assert.equal(paused.state, 'paused');
+  assert.equal(paused.offset, 8);
+  assert.match(paused.issue, /yeterli boş alan yok/);
+  assert.equal((await route.PATCH(chunkRequest('PATCH', { id, offset: 8 }))).status, 200);
+  await new Promise(setImmediate);
+  assert.equal((await readStatus()).state, 'complete');
+  assert.equal(writes, 1);
+  assert.equal(publishes, 2);
 });
 
 test('browser resumes from the acknowledged byte after a lost response and shrinks a timed-out chunk', async () => {

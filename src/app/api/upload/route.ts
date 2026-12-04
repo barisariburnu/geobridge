@@ -224,10 +224,9 @@ export async function PATCH(request: NextRequest) {
       bodyConsumed = true;
       return body;
     });
-    return NextResponse.json(
-      { success: true, offset: nextOffset },
-      bodyConsumed ? undefined : { headers: { Connection: 'close' } },
-    );
+    // A replay may still be sending its body when the saved offset is returned.
+    if (!bodyConsumed && request.body) await readLimitedBody(request, UPLOAD_CHUNK_BYTES);
+    return NextResponse.json({ success: true, offset: nextOffset });
   } catch (error) {
     return uploadErrorResponse(error, request);
   }
@@ -235,7 +234,7 @@ export async function PATCH(request: NextRequest) {
 
 export async function DELETE(request: NextRequest) {
   try {
-    cancelChunkedUpload(uploadId(request));
+    await cancelChunkedUpload(uploadId(request));
     return NextResponse.json({ success: true });
   } catch (error) {
     return uploadErrorResponse(error, request);
