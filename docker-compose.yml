@@ -1,11 +1,21 @@
+name: geobridge
+
 services:
-  geobridge-uploader:
+  geobridge:
     build:
       context: .
-      dockerfile: Dockerfile
-    container_name: geobridge-uploader
+      args:
+        MONITORING_SOURCE_REVISION: "${SOURCE_COMMIT:-}"
     env_file:
       - .env
+    environment:
+      TARGET_PATH: "${TARGET_PATH:-${GEOSERVER_DATA_DIR:?Set GEOSERVER_DATA_DIR to the data directory on the SSH host}/uploads}"
     ports:
-      - "2326:3000"
+      - "${GEOBRIDGE_BIND_ADDRESS:-127.0.0.1}:${GEOBRIDGE_PORT:-2326}:3000"
     restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api').then(response => process.exit(response.ok ? 0 : 1)).catch(() => process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      start_period: 15s
+      retries: 3
