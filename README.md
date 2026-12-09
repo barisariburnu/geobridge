@@ -36,7 +36,7 @@ The `geobridge` Compose project runs the web application. It connects over SSH/S
 1. Install Docker Engine with the Docker Compose plugin. Clone the repository and create your local configuration file.
 
    ```bash
-   git clone https://github.com/barisariburnu/geobridge-uploader.git geobridge
+   git clone https://github.com/barisariburnu/geobridge.git
    cd geobridge
    cp .env.example .env
    chmod 600 .env
