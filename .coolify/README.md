@@ -16,6 +16,12 @@ Sırlar yalnız Coolify’da, runtime kapsamıyla saklanır; Compose çıktısı
 
 Production GlitchTip kurulumu ve sentetik kontrol: [MONITORING.md](MONITORING.md).
 
+## Yükleme hedefi
+
+Çalışma ortamında `GEOSERVER_DATA_DIR` değişkenine SSH sunucusundaki gerçek GeoServer veri dizinini girin. GeoServer konteyner kullanıyorsa veri dizini eşlemesinin ana sunucu tarafındaki yolunu kullanın. Örneğin `/srv/geoserver/data_dir` değeri `/srv/geoserver/data_dir/uploads` hedefini oluşturur.
+
+`TARGET_PATH` ve eski `CBS_GEOBRIDGE_UPLOADER_TARGET_PATH` ayarları açıkça verilirse varsayılan hedefi geçersiz kılar. Veri dizininden türetilen hedefi kullanmak için iki ayarı da boş bırakın. SFTP hesabına yalnızca gereken erişimi, GeoServer çalışma hesabına da yeni dosyalar için okuma iznini yerel sunucuda verin.
+
 ## Büyük dosya yüklemeleri
 
 Üretim ortam değişkenlerinde dosya başına 200 GB için `CBS_GEOBRIDGE_UPLOADER_UPLOAD_MAX_FILE_SIZE_GB=200` girin. Node sunucusuna 48 saatlik istek süresi tanımak için `CBS_GEOBRIDGE_UPLOADER_UPLOAD_REQUEST_TIMEOUT_SECONDS=172800` girin ve uygulamayı yeniden dağıtın.

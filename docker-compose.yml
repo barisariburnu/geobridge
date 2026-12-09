@@ -10,6 +10,7 @@ services:
       - .env
     environment:
       TARGET_PATH: "${TARGET_PATH:-${GEOSERVER_DATA_DIR:?Set GEOSERVER_DATA_DIR to the data directory on the SSH host}/uploads}"
+      TEMP_UPLOAD_PATH: "${TEMP_UPLOAD_PATH:-/tmp}"
     ports:
       - "${GEOBRIDGE_BIND_ADDRESS:-127.0.0.1}:${GEOBRIDGE_PORT:-2326}:3000"
     restart: unless-stopped

@@ -85,6 +85,21 @@ The `geobridge` Compose project runs the web application. It connects over SSH/S
 
 5. Open [http://localhost:2326](http://localhost:2326), sign in, and upload a small file. Verify that it appears in GeoBridge's file list and in `data_dir/uploads` on the SSH host.
 
+### Use `data_dir/uploads` as the persistent destination
+
+In the local `.env`, set the absolute path on the **SSH host** and leave `TARGET_PATH` unset. With this example, GeoBridge writes to `/srv/geoserver/data_dir/uploads`. In the GeoServer file browser, that location appears as `data_dir/uploads`.
+
+```dotenv
+GEOSERVER_DATA_DIR=/srv/geoserver/data_dir
+SUDO_ENABLED=false
+```
+
+Use the host-side source of the GeoServer data-directory mount when GeoServer runs in a container. Give the SFTP account traversal access to the parent path and write access to `uploads`. Give the GeoServer runtime read access to the files created there. With direct SFTP access, partial and completed uploads stay in the same directory. `TEMP_UPLOAD_PATH` is the fallback directory for deployments that explicitly enable sudo.
+
+After changing the destination of an existing Compose deployment, apply the local settings with `docker compose up -d --force-recreate geobridge`. GeoBridge then lists files from the new directory. Files at the previous destination stay on the SSH host. The [Coolify manifest](.coolify/compose.yaml) also derives `data_dir/uploads` from `GEOSERVER_DATA_DIR` when neither target override is set.
+
+### Network and lifecycle
+
 Compose binds to loopback by default. Use `GEOBRIDGE_BIND_ADDRESS` and `GEOBRIDGE_PORT` if the web listener needs a different address or port. For an HTTPS reverse proxy, route to GeoBridge at the root of its hostname and set `SECURE_COOKIES=true`. Allow enough time to receive each upload chunk. Multipart clients send the whole file in one request, so configure the proxy's body limit and timeout for that flow.
 
 `docker compose down` stops and removes the application resources. Uploaded files persist in the GeoServer data directory.
