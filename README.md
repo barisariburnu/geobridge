@@ -29,6 +29,8 @@ GeoBridge is an open-source Next.js application for securely uploading geospatia
 5. File listing/deletion is handled via [`/api/files`](src/app/api/files/route.ts).
 6. Upload constraints are resolved from `.env` through [`getUploadConfig()`](src/lib/upload-config.ts:53).
 
+[AI agent installation guide](AGENT_INSTALL.md) for provisioning a fresh host and verifying uploads.
+
 ## Docker Compose
 
 The `geobridge` Compose project runs the web application. It connects over SSH/SFTP to a Linux host that already has a GeoServer data directory. GeoBridge requires no database. To keep uploaded files on a single host, run GeoBridge and its HTTPS entry point on the GeoServer host.
