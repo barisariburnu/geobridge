@@ -1,29 +1,29 @@
-# GeoBridge AI ajanı kurulum rehberi
+# GeoBridge AI agent installation guide
 
-Bu dosya bir uygulama talimatıdır. GeoBridge'i yetkilendirilen Linux sunucuda bu reponun Docker Compose tanımıyla sıfırdan kur. Komutları sırayla çalıştır ve doğrulama tamamlanana kadar devam et. GeoBridge dosya yükleme ve listeleme için SSH/SFTP kullanır. Mevcut bir GeoServer veri dizini veya kullanıcı tarafından yetkilendirilmiş bir SSH hedefi yeterlidir.
+Use this runbook to install GeoBridge from scratch on the authorized Linux host with this repository's Docker Compose configuration. Run the commands in order and verify the resulting service. GeoBridge uses SSH/SFTP to upload and list files. It needs an existing GeoServer data directory or another SSH destination authorized by the operator.
 
-## 1. Hedefi ve girdileri belirle
+## 1. Identify the host and installation inputs
 
-| Girdi | Karar |
+| Input | Instructions |
 | --- | --- |
-| GeoBridge sunucusu | Kullanıcının belirttiği Linux sunucuda `hostname` ve `id` ile doğru oturumu doğrula. İlk SSH bağlantısında host anahtarını güvenilir bir kanaldan doğrula. |
-| Kaynak sürümü | Kullanıcının belirttiği Git ref'ini veya `main` dalındaki güncel commit'i kullan. |
-| SSH işlemleri | SFTP ve uzaktan komut çalıştırmayı destekleyen SSH adresi, port ve sınırlı yetkili hesap belirle. Uygulamanın SSH sunucusuna kapsayıcı içinden ulaşabildiğini doğrula. |
-| Veri dizini | GeoServer veri dizininin SSH sunucusunda görünen mutlak yolunu edin. Varsayılan hedef bu yolun altındaki `uploads` dizinidir. |
-| Web erişimi | Varsayılan adres localhost ve `2326` portudur. Ağdan erişim istendiyse HTTPS alan adı, TLS yapılandırması ve erişim sınırlarını doğrula. |
+| GeoBridge host | Verify the session on the Linux host provided by the operator with `hostname` and `id`. Verify the host key through a trusted channel before the first SSH connection. |
+| Source revision | Use the Git ref specified by the operator or the latest commit on `main`. |
+| SSH destination | Identify the SSH address, port, and limited-privilege account. The account must support SFTP and remote command execution. Verify that the container can reach the SSH server. |
+| Data directory | Obtain the absolute path to the GeoServer data directory as seen by the SSH host. The default destination is its `uploads` subdirectory. |
+| Web access | The default listener is localhost on port `2326`. If network access is requested, verify the HTTPS hostname, TLS configuration, and access scope. |
 
-İki fiziksel sunucu kullanılırsa tarayıcı dosyayı önce GeoBridge'e gönderir ve GeoBridge veriyi SFTP'ye aktarır. Dosya trafiği tek sunucuda kalacaksa GeoBridge ile HTTPS girişini GeoServer'ın bulunduğu sunucuya kur. Aynı sunucuda kurulumda da SSH hedefi kapsayıcıdan erişilebilir olmalıdır.
+With separate hosts, the browser sends data to GeoBridge, which streams it to the destination over SFTP. To keep upload traffic on one server, run GeoBridge and its HTTPS entry point on the GeoServer host. The GeoBridge container still needs access to the SSH endpoint.
 
-Hedef veya yetki eksikse yalnızca eksik bilgiyi iste. Mevcut bir GeoBridge kurulumu veya dolu port varsa, bu işlem için boş bir dizin ve port seç. Bu kurulum mevcut bir kurulumun yerini alacaksa bunu kullanıcıyla ayrıca doğrula. Başka bir kuruluma ait dosya, DNS veya konteynerlere işlem yapma.
+If the target or authorization is unclear, request only the missing information. If an existing GeoBridge deployment or occupied port is detected, choose a fresh directory and available port. Confirm with the operator before replacing an existing deployment. Limit file, DNS, and container changes to this installation.
 
-## 2. Docker ve SSH hedefini hazırla
+## 2. Prepare Docker and the SSH destination
 
-1. `cat /etc/os-release`, `df -h`, `docker info` ve `docker compose version` ile hostu kontrol et. Docker ve Compose eksikse dağıtımın resmi paket kurulum adımlarını uygula. [Docker Engine](https://docs.docker.com/engine/install/) · [Docker Compose](https://docs.docker.com/compose/install/)
-2. SFTP adresine güvenilir SSH anahtarıyla bağlan. GeoServer konteyner içindeyse ilgili sunucuda `docker inspect <geoserver-container>` ile veri dizini mount'unun host tarafını bul. Örneğin host kaynağı `/srv/geoserver/data_dir` ise hedef `/srv/geoserver/data_dir/uploads` olur. Veri dizini ve varsa diskin mount edildiğini kontrol et. Büyük dosya için hedef alanda yeterli boşluk olduğunu `df -h` ile doğrula.
-3. Yetki verilmişse yalnızca bu kurulum için bir SSH hesabı ve ED25519 anahtar çifti oluştur. Var olan bir hesabı kullanacaksan kullanıcıdan bu hesabın erişimini doğrula. Özel anahtarı GeoBridge sunucusunda depo içindeki Git tarafından yok sayılan `secrets/geobridge_ssh_key` dosyasında `0600` izinle sakla. SSH sunucusuna yalnızca açık anahtarı ekle ve var olan `authorized_keys` satırlarını koru. Hesap SFTP'nin yanı sıra `mkdir`, `stat`, `df`, `ls`, `chmod` ve yayınlama için kullanılan dosya komutlarını çalıştırabilmelidir. Sadece SFTP alt sistemi sunan bir hesap bu sürüm için yeterli değildir.
-4. SSH sunucusunda gerekirse `uploads` alt dizinini oluştur. SFTP hesabına üst dizinlerde geçiş izni, yükleme dizininde gerekli yazma ve listeleme erişimi ver. GeoServer çalışma kullanıcısının yeni dosyaları okuyabilmesini sağla. Gerekiyorsa yalnızca ilgili yollara ACL uygula. Var olan verileri taşımadan veya sahipliğini değiştirmeden bu izinleri doğrula. Etkin SELinux için mevcut GeoServer mount'unun etiketini koru.
+1. Check the host with `cat /etc/os-release`, `df -h`, `docker info`, and `docker compose version`. If Docker Engine or Compose is missing, follow the official package installation steps for the host distribution. [Docker Engine](https://docs.docker.com/engine/install/) and [Docker Compose](https://docs.docker.com/compose/install/)
+2. Connect to the SFTP host using a trusted SSH key. If GeoServer runs in a container, use `docker inspect <geoserver-container>` on that host to find the mount source for the data directory. For example, if the mount source is `/srv/geoserver/data_dir`, the destination is `/srv/geoserver/data_dir/uploads`. Confirm the data directory and any backing disk are mounted. Check available space with `df -h` before large uploads.
+3. If authorized, create a dedicated SSH account and ED25519 key pair for this installation. Confirm access with the operator before reusing an existing account. Save the private key on the GeoBridge host as `secrets/geobridge_ssh_key` inside the checkout with mode `0600`. Git ignores this path. Add only the public key to the SSH server and preserve existing `authorized_keys` entries. The account needs SFTP and permission to run `mkdir`, `stat`, `df`, `ls`, `chmod`, and the file commands used to publish an upload.
+4. Create the `uploads` subdirectory on the SSH host if needed. Give the account traversal access to the parent directories and write and list access to the upload directory. Verify the GeoServer runtime account can read new files. Apply ACLs only to the required paths. Preserve existing files and ownership. On SELinux hosts, keep the existing GeoServer mount labels.
 
-## 3. GeoBridge'i yapılandır ve başlat
+## 3. Configure and start GeoBridge
 
 ```bash
 git clone https://github.com/barisariburnu/geobridge.git
@@ -34,15 +34,15 @@ if [ ! -e .env ]; then cp .env.example .env; fi
 chmod 600 .env
 ```
 
-Yeni kurulum için `.env` içinde şu değerleri ayarla. Parola ve anahtarları secret store ya da erişimi kısıtlı yerel dosyalar üzerinden sağla. Parola değerlerini çıktı, komut argümanları veya Git'e yazma. Ayar dosyasını shell betiği olarak çalıştırma.
+For a new installation, set the following values in `.env`. Keep passwords and keys in a secret store or protected local files. Keep credential values out of command arguments, terminal output, and Git. Treat `.env` as a settings file.
 
-- `GEOSERVER_DATA_DIR` SSH sunucusundaki mutlak veri dizinidir. Compose `/uploads` ekler. Bu hedefi kullanmak için `TARGET_PATH` ayarını boş bırak. `SUDO_ENABLED=false` kullan ve dizine doğrudan yazma izni ver.
-- `SSH_HOST`, `SSH_PORT` ve `SSH_USERNAME` doğrulanmış bağlantıyı gösterir. GeoBridge ve SSH aynı Linux hostundaysa `SSH_HOST=host.docker.internal` değerini aşağıdaki `extra_hosts` eşlemesiyle kullanabilir veya kapsayıcıdan erişilebilen host adresini seçebilirsin.
-- `AUTH_USERNAME` web kullanıcısıdır. `AUTH_PASSWORD` ve `SESSION_SECRET` için `openssl rand -hex 32` ile iki farklı değer üret ve doğrudan yerel dosyaya yaz. Yerel HTTP testi için `SECURE_COOKIES=false`, HTTPS yayını için `SECURE_COOKIES=true` kullan.
-- `UPLOAD_MAX_FILE_SIZE_GB` ve `UPLOAD_ALLOWED_EXTENSIONS` için istenen değerleri seç. İstek gövdesi sınırı multipart istemcilerinde dosyayı, tarayıcıda tek bir 8 MiB parçayı kapsamalıdır.
-- `GEOBRIDGE_BIND_ADDRESS=127.0.0.1` ve `GEOBRIDGE_PORT=2326` yerel varsayılanlardır. `ss -ltn` ile portun uygun olduğunu doğrula.
+- Set `GEOSERVER_DATA_DIR` to the absolute data-directory path on the SSH host. Compose appends `/uploads`. Leave `TARGET_PATH` unset to use this destination. Set `SUDO_ENABLED=false` and grant the SSH account direct write access.
+- Set `SSH_HOST`, `SSH_PORT`, and `SSH_USERNAME` to the verified connection details. On a shared Linux host, use `SSH_HOST=host.docker.internal` with the `extra_hosts` mapping below, or select a host address the container can reach.
+- Set `AUTH_USERNAME` to the web login name. Generate separate values for `AUTH_PASSWORD` and `SESSION_SECRET` with `openssl rand -hex 32` and write them directly to the local file. Use `SECURE_COOKIES=false` for local HTTP testing and `SECURE_COOKIES=true` for HTTPS.
+- Set `UPLOAD_MAX_FILE_SIZE_GB` and `UPLOAD_ALLOWED_EXTENSIONS` as needed. The proxy's request body limit must accommodate a browser chunk of up to 8 MiB or the full file for a multipart client.
+- The defaults are `GEOBRIDGE_BIND_ADDRESS=127.0.0.1` and `GEOBRIDGE_PORT=2326`. Check availability with `ss -ltn`.
 
-Anahtar kullanıyorsan `.env` içindeki `SSH_PASSWORD` boş kalsın ve aşağıdaki yerel `docker-compose.override.yml` dosyasını oluştur. `extra_hosts` satırlarını yalnızca aynı Linux hostunun SSH servisine bağlanmak için kullan. Başka bir hedefte bu iki satırı çıkar. Yetkilendirilen parola tabanlı SSH akışı için anahtar mount'u yerine `SSH_PASSWORD` kullanılabilir.
+For SSH key authentication, leave `SSH_PASSWORD` empty and create the local `docker-compose.override.yml` below. Include `extra_hosts` only when connecting to the SSH service on the same Linux host. When password authentication is authorized, use `SSH_PASSWORD` in place of the key mount.
 
 ```yaml
 services:
@@ -64,16 +64,16 @@ SOURCE_COMMIT="$(git rev-parse HEAD)" docker compose up -d --build --wait --wait
 docker compose ps
 ```
 
-Dockerfile sürümü imaja yazmak için tam Git commit'ini kullanır. GeoBridge'i yeniden derlerken `SOURCE_COMMIT` ver. Sorun halinde `docker compose logs --tail 100 geobridge` ile ilk hatayı belirle. Docker çalışma servisi ve imaj yeniden başlatma ilkesi uygulamayı host açılışında tekrar başlatabilir.
+The Dockerfile uses the full Git commit to label the image. Supply `SOURCE_COMMIT` on rebuilds. If startup fails, inspect `docker compose logs --tail 100 geobridge`. With Docker enabled at boot, the configured restart policy can bring the application back after the host restarts.
 
-### HTTPS istendiğinde
+### Enable HTTPS when requested
 
-Yetkilendirilen bir Nginx veya eşdeğer reverse proxy'de bağımsız hostname'in kökünü GeoBridge'e yönlendir. Bu reponun Compose imajı kök URL'de çalışır. Nginx ve GeoBridge aynı hostta ise upstream için `127.0.0.1:<GEOBRIDGE_PORT>` kullan. Kapsayıcı proxy kullanıyorsan yalnızca ilgili ağı bağla ve proxy'den erişilebilen servis adını kullan. Proxy'de `Host` ve `X-Forwarded-Proto` başlıklarını ilet, istek gövdesi tamponlamasını kapat ve tarayıcının bir parçasını alabilecek `client_max_body_size` ve zaman aşımı ayarla. Tek istekte multipart yüklemeler için sınır ayrıca dosya boyutuna uygun olmalı. Geçerli TLS sertifikası ve doğru CA zinciri olmadan HTTPS tamamlandı olarak raporlama. DNS ve güvenlik duvarında yalnızca yetki verilmiş değişiklikleri yap.
+Configure an authorized Nginx or equivalent reverse proxy to route the root of a dedicated hostname to GeoBridge. The Compose image serves the application at the root URL. If Nginx and GeoBridge share a host, use `127.0.0.1:<GEOBRIDGE_PORT>` as the upstream. If the proxy runs in a container, attach it only to the required network and use an upstream it can reach. Forward `Host` and `X-Forwarded-Proto`, disable request body buffering, and size `client_max_body_size` and timeouts for at least one browser chunk. Multipart clients also need room for the whole file in one request. Verify HTTPS with a trusted certificate chain. Apply only authorized DNS and firewall changes.
 
-## 4. Yüklemeyi uçtan uca doğrula
+## 4. Verify uploads end to end
 
-1. `docker compose ps` ve `docker compose port geobridge 3000` ile servisi doğrula. `GET /api` ve `GET /api/upload` istekleri seçilen URL'ye başarılı olmalı. HTTPS kurulumu istendiyse testi o adreste ve TLS doğrulaması açıkken yap.
-2. Aşağıdaki testi kurulum dizininden çalıştır. `GEOBRIDGE_TEST_URL` değişkenini karşılık gelen yerel veya HTTPS adresine ayarla. Test, burada üretilen rastgele isimli küçük bir GeoJSON kullanır. Format izinli değilse izinli bir sentetik örnekle aynı API çağrılarını yap.
+1. Check the service with `docker compose ps` and `docker compose port geobridge 3000`. Confirm `GET /api` and `GET /api/upload` succeed at the configured URL. If HTTPS was requested, use the HTTPS URL and keep TLS verification enabled.
+2. From the installation directory, run the test below. Set `GEOBRIDGE_TEST_URL` to the local or HTTPS address. The test uploads a randomly named synthetic GeoJSON. If GeoJSON is disabled, use an allowed synthetic file with the same API flow.
 
    ```bash
    python3 - <<'PY'
@@ -131,7 +131,7 @@ Yetkilendirilen bir Nginx veya eşdeğer reverse proxy'de bağımsız hostname'i
        assert outcome["state"] != "paused", outcome.get("issue")
        time.sleep(1)
    else:
-       raise SystemExit("Test yüklemesi tamamlanmadı.")
+       raise SystemExit("The test upload did not complete.")
    status, outcome = request("/api/files")
    assert status == 200 and outcome["success"]
    assert any(entry["name"] == name and entry["size"] == len(payload) for entry in outcome["files"])
@@ -139,5 +139,5 @@ Yetkilendirilen bir Nginx veya eşdeğer reverse proxy'de bağımsız hostname'i
    PY
    ```
 
-3. Testin bastığı dosya adıyla SSH hedefinde `sha256sum` çalıştır. Beklenen özetle eşleştiğini doğrula. GeoServer çalışıyorsa yeni dosyanın kendi çalışma hesabından okunabildiğini de kontrol et. Yalnızca bu test için üretilen ve özeti doğrulanan dosyayı temizle. Başka dosyaları silme.
-4. Kurulum dizinini, commit'i, doğrulanan web adresini ve SSH hedefini, yükleme doğrulamasını ve varsa eksik kalan adımı bildir. Parola ve anahtarları rapora ekleme.
+3. Run `sha256sum` on the SSH host for the file printed by the test and compare the result with the expected checksum. If GeoServer is running, verify that its runtime account can read the new file. Remove only the test file after confirming its name and checksum.
+4. Report the installation directory, source commit, verified web URL, SSH destination, upload results, and any remaining blockers. Keep credentials out of the report.
